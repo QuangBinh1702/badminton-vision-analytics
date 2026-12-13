@@ -1,0 +1,681 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Badminton Analytics · Live demo</title>
+<style>
+  :root {
+    --bg: #0b1220; --panel: #121c2e; --panel-2: #182438; --line: #26344d; --text: #e8eef8; --muted: #8fa3bf;
+    --accent: #35d08a; --shuttle: #ffe628; --warn: #ffb347; --bad: #ff6b6b;
+    --p0: #e74c3c; --p1: #3498db; --p2: #9b59b6; --p3: #f1c40f;
+  }
+  * { box-sizing: border-box; scrollbar-color: #33456a transparent; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 14px; padding: 14px 20px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: .01em; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  .pill { margin-left: auto; padding: 4px 10px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .pill b { color: var(--text); font-weight: 600; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-right: 6px; vertical-align: 1px; }
+  .dot.live { background: var(--bad); box-shadow: 0 0 0 0 rgba(255,107,107,.6); animation: pulse 1.4s infinite; }
+  .dot.ok { background: var(--accent); }
+  @keyframes pulse { to { box-shadow: 0 0 0 9px rgba(255,107,107,0); } }
+  @media (prefers-reduced-motion: reduce) { .dot.live { animation: none; } }
+
+  main { display: grid; grid-template-columns: 300px minmax(0, 1fr) 330px; gap: 16px; padding: 16px 20px 28px; align-items: start; }
+  @media (max-width: 1250px) { main { grid-template-columns: 280px minmax(0, 1fr); } .side { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; } .side .card { margin: 0; } }
+  @media (max-width: 760px) { main { grid-template-columns: minmax(0, 1fr); padding: 12px 16px 24px; } }
+
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 16px; }
+  .card h2 { margin: 0 0 10px; font-size: 11.5px; letter-spacing: .09em; text-transform: uppercase; color: var(--muted); font-weight: 650; }
+  label { display: block; color: var(--muted); font-size: 12px; margin: 10px 0 4px; }
+  select, input[type=text], input[type=url] { width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: inherit; }
+  select:focus, input:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > * { flex: 1; min-width: 0; }
+  button { font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); padding: 8px 12px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: #3b4e70; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #062014; font-weight: 650; }
+  button.danger { border-color: #6b2b33; color: #ffb0b0; }
+  .seg { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; background: var(--panel-2); color: var(--muted); }
+  .seg button[aria-pressed=true] { background: #23365a; color: var(--text); font-weight: 600; }
+  .check { display: flex; gap: 8px; align-items: center; color: var(--text); font-size: 13px; margin-top: 10px; }
+  .check input { accent-color: var(--accent); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .name { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .name i { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .name span { color: var(--muted); font-size: 12px; width: 62px; flex: none; }
+
+  .stage { position: relative; background: #000; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; aspect-ratio: 16 / 9; }
+  .stage img, .stage video, .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; object-fit: contain; }
+  .stage canvas { touch-action: none; }
+  .stage .msg { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); text-align: center; padding: 20px; pointer-events: none; }
+  .stagebar { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-height: 30px; margin-bottom: 8px; align-items: center; color: var(--muted); font-size: 13px; }
+  .badge { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; font-size: 12px; color: var(--text); }
+  .tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+  @media (max-width: 760px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; min-width: 0; }
+  .tile .k { color: var(--muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+  .tile .v { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile .v small { font-size: 13px; color: var(--muted); font-weight: 500; margin-left: 3px; }
+
+  .bar { margin-top: 10px; }
+  .bar .top { display: flex; justify-content: space-between; font-size: 13px; }
+  .bar .top b { font-variant-numeric: tabular-nums; }
+  .bar .track { height: 8px; background: var(--panel-2); border-radius: 4px; margin-top: 4px; overflow: hidden; }
+  .bar .fill { height: 100%; width: 0; border-radius: 4px; transition: width .25s linear; }
+  #map { width: 100%; height: auto; display: block; }
+  .feed { max-height: 260px; overflow: auto; margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
+  .feed li { display: grid; grid-template-columns: 30px 52px 1fr auto; gap: 8px; padding: 6px 2px; border-bottom: 1px solid var(--line); align-items: center; font-size: 13px; }
+  .feed li .n { color: var(--muted); }
+  .feed li .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .feed li .who i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .feed li .spd { font-weight: 650; }
+  .feed li .spd.wait { color: var(--muted); font-weight: 400; }
+  .tag { font-size: 10.5px; color: var(--warn); border: 1px solid #5c4a2a; border-radius: 4px; padding: 0 4px; margin-left: 6px; }
+  .empty { color: var(--muted); font-size: 13px; padding: 6px 0; }
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; font-size: 13px; }
+  .kv span { color: var(--muted); }
+  .kv b { font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
+  pre { margin: 0; background: #0a101c; border: 1px solid var(--line); border-radius: 8px; padding: 10px; font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #c7d6ee; overflow: auto; max-height: 300px; white-space: pre; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+  .err { color: var(--bad); font-size: 13px; margin-top: 8px; }
+  .calls { list-style: none; margin: 0; padding: 0; }
+  .calls li { border-bottom: 1px solid var(--line); }
+  .calls button { all: unset; box-sizing: border-box; width: 100%; display: grid; grid-template-columns: 58px 1fr; gap: 10px; padding: 8px 2px; cursor: pointer; align-items: center; }
+  .calls button:disabled { cursor: progress; opacity: .75; }
+  .calls button:focus-visible { outline: 2px solid var(--accent); }
+  .call { font-weight: 800; font-size: 15px; text-align: center; border-radius: 6px; padding: 4px 0; color: #08131f; }
+  .call.in { background: var(--accent); } .call.out { background: var(--bad); } .call.unsure { background: var(--warn); }
+  .calls .d1 { font-size: 13px; } .calls .d2 { font-size: 12px; color: var(--muted); }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 14px; padding: 16px; width: min(1100px, 94vw); }
+  dialog::backdrop { background: rgba(3, 6, 12, .75); }
+  dialog h3 { margin: 0 0 4px; font-size: 18px; } dialog p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+  dialog video, dialog img { width: 100%; display: block; border-radius: 8px; background: #000; }
+  dialog .tabs { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+  dialog .tabs button[aria-pressed=true] { background: #23365a; }
+  .library { padding: 0 20px 32px; }
+  .library h2 { font-size: 15px; margin: 0 0 4px; } .library p { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+  .shot { all: unset; box-sizing: border-box; cursor: pointer; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; display: block; }
+  .shot:hover { border-color: #3b4e70; } .shot:focus-visible { outline: 2px solid var(--accent); }
+  .shot img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; background: #000; }
+  .shot .cap { display: grid; grid-template-columns: 58px 1fr; gap: 10px; padding: 10px; align-items: center; }
+  .shot .d1 { font-size: 13px; } .shot .d2 { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 760px) { .library { padding: 0 16px 24px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Badminton Analytics</h1>
+  <span class="sub">Phân tích trực tiếp từ một camera cố định: cú đánh · tốc độ cầu · quãng đường · vị trí</span>
+  <span class="pill" id="health"><span class="dot"></span>đang kết nối…</span>
+</header>
+
+<main>
+  <!-- ------------------------------------------------ setup -->
+  <section>
+    <div class="card">
+      <h2>1 · Nguồn video</h2>
+      <label for="sample">Video mẫu trên máy chủ</label>
+      <select id="sample"></select>
+      <label for="url">hoặc luồng trực tiếp (RTSP / RTMP / HLS)</label>
+      <input type="url" id="url" placeholder="rtsp://camera/stream" autocomplete="off">
+      <label for="file">hoặc tải video lên</label>
+      <div class="row">
+        <button id="pick">Chọn tệp…</button>
+        <input type="file" id="file" accept="video/*" hidden>
+      </div>
+      <div class="hint" id="srcinfo">Camera phải cố định, đặt sau một đầu sân và thấy đủ 4 góc sân.</div>
+    </div>
+
+    <div class="card">
+      <h2>2 · Trận đấu</h2>
+      <div class="seg" role="group" aria-label="Kiểu trận">
+        <button id="m2" aria-pressed="true">Đánh đơn</button>
+        <button id="m4" aria-pressed="false">Đánh đôi</button>
+      </div>
+      <div id="names"></div>
+      <label class="check"><input type="checkbox" id="loop" checked> Lặp lại video khi hết</label>
+    </div>
+
+    <div class="card">
+      <h2>3 · Sân</h2>
+      <div class="kv"><span>Độ khớp vạch sân</span><b id="fit">—</b></div>
+      <div class="hint" id="courthint">Kéo 4 chấm tròn tới 4 góc ngoài cùng của sân nếu các vạch đỏ chưa trùng vạch sân.</div>
+      <div class="row" style="margin-top:10px"><button id="auto">Tự dò lại</button></div>
+    </div>
+
+    <div class="row">
+      <button class="primary" id="start" disabled style="flex:2">Bắt đầu phân tích</button>
+      <button class="danger" id="stop" disabled>Dừng</button>
+    </div>
+    <div class="err" id="err" role="alert"></div>
+  </section>
+
+  <!-- ------------------------------------------------ stage -->
+  <section>
+    <div class="stagebar">
+      <span id="stagehint">Xem trước và căn chỉnh sân</span>
+      <span class="badge" id="state" hidden></span>
+      <span class="badge" id="delay" hidden></span>
+    </div>
+    <div class="stage" id="stage">
+      <img id="live" alt="Video trực tiếp có lớp phủ số liệu" hidden>
+      <video id="livev" muted playsinline hidden></video>
+      <canvas id="calib"></canvas>
+      <div class="msg" id="stagemsg">Chọn nguồn video để bắt đầu</div>
+    </div>
+    <div class="tiles">
+      <div class="tile"><div class="k">Thời gian</div><div class="v" id="t-time">00:00.0</div></div>
+      <div class="tile"><div class="k">Số cú đánh</div><div class="v" id="t-hits">0</div></div>
+      <div class="tile"><div class="k">Tốc độ cầu</div><div class="v" id="t-speed">—</div></div>
+      <div class="tile"><div class="k">Nhanh nhất</div><div class="v" id="t-max">—</div></div>
+      <div class="tile"><div class="k">Loạt đánh</div><div class="v" id="t-rally">1</div></div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>Dữ liệu hệ thống của bạn nhận được (WebSocket, mỗi khung hình một bản tin)</h2>
+      <pre id="json">{ }</pre>
+      <details style="margin-top:10px"><summary>Cách kết nối</summary>
+<pre id="snippet"></pre></details>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------ side -->
+  <section class="side">
+    <div class="card">
+      <h2>Quãng đường di chuyển (m)</h2>
+      <div id="bars"><div class="empty">Chưa có dữ liệu</div></div>
+    </div>
+    <div class="card">
+      <h2>Bản đồ sân</h2>
+      <canvas id="map" width="300" height="420" role="img" aria-label="Vị trí người chơi và điểm đánh trên sân"></canvas>
+    </div>
+    <div class="card">
+      <h2>Challenge · cầu trong / ngoài</h2>
+      <ul class="calls" id="calls"><li class="empty" style="border:0">Mỗi khi cầu chạm sân, kết quả in/out kèm ảnh và video minh chứng sẽ hiện ở đây</li></ul>
+    </div>
+    <div class="card">
+      <h2>Các cú đánh</h2>
+      <ul class="feed" id="feed"><li class="empty" style="display:block;border:0">Chưa có cú đánh nào</li></ul>
+    </div>
+    <div class="card">
+      <h2>Hiệu năng</h2>
+      <div class="kv">
+        <span>Thiết bị</span><b id="p-dev">—</b>
+        <span>Xử lý mỗi khung hình</span><b id="p-ms">—</b>
+        <span>Tốc độ tối đa</span><b id="p-fps">—</b>
+        <span>Tốc độ nguồn</span><b id="p-in">—</b>
+        <span>Độ trễ kết quả</span><b id="p-delay">—</b>
+      </div>
+    </div>
+  </section>
+</main>
+
+<section class="library" aria-labelledby="hl-h">
+  <h2 id="hl-h">Highlight · pha bóng hay <span id="hl-n" style="color:var(--muted);font-weight:400"></span></h2>
+  <p>Sau mỗi loạt đánh, cú đánh hay nhất (nhanh nhất, ưu tiên smash và cú ăn điểm) được dựng lại thành đoạn replay quay chậm.</p>
+  <div class="grid" id="hl"><div class="empty">Chưa có highlight nào</div></div>
+</section>
+
+<section class="library" aria-labelledby="lib-h">
+  <h2 id="lib-h">Thư viện Challenge <span id="lib-n" style="color:var(--muted);font-weight:400"></span></h2>
+  <p>Mọi kết luận in/out đều được lưu lại trên máy chủ kèm ảnh và video. Bấm vào để chiếu lại bất cứ lúc nào, kể cả sau khi phiên phân tích đã kết thúc.</p>
+  <div class="grid" id="lib"><div class="empty">Chưa có Challenge nào được lưu</div></div>
+</section>
+
+<dialog id="proof" aria-labelledby="proof-h">
+  <h3 id="proof-h"></h3><p id="proof-p"></p>
+  <div class="tabs">
+    <button id="tab-v" aria-pressed="true">Video quay chậm</button><button id="tab-i" aria-pressed="false">Ảnh điểm rơi</button>
+    <a id="dl-v" download style="margin-left:auto"><button>Tải video</button></a><a id="dl-i" download><button>Tải ảnh</button></a>
+    <button id="proof-del" class="danger">Xoá</button>
+    <button id="proof-x">Đóng</button>
+  </div>
+  <video id="proof-v" controls loop muted playsinline></video>
+  <img id="proof-i" alt="Ảnh minh chứng điểm rơi của cầu" hidden>
+</dialog>
+<script>
+const $ = id => document.getElementById(id);
+const COLORS = ['#e74c3c', '#3498db', '#9b59b6', '#f1c40f'];
+const COURT_W = 6.10, COURT_L = 13.40, NET_Y = 6.70;
+const S = { source: null, players: 2, corners: null, frameSize: null, lines: [], net: null, img: null,
+            session: null, ws: null, last: null, hits: new Map(), calls: new Map(), spots: [], trail: [], running: false };
+
+const api = async (path, opt) => {
+  const r = await fetch(path, opt);
+  if (!r.ok) { let d = r.statusText; try { d = (await r.json()).detail || d; } catch (e) {} throw new Error(d); }
+  return r.json();
+};
+const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+const setErr = m => { $('err').textContent = m || ''; };
+const fmtTime = t => String(Math.floor(t / 60)).padStart(2, '0') + ':' + (t % 60).toFixed(1).padStart(4, '0');
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// ------------------------------------------------------------------ setup
+function renderNames() {
+  const sides = S.players === 2 ? [['Gần camera'], ['Xa camera']] : [['Gần · trái', 'Gần · phải'], ['Xa · trái', 'Xa · phải']];
+  const defaults = S.players === 2 ? ['Người gần', 'Người xa'] : ['Gần trái', 'Gần phải', 'Xa trái', 'Xa phải'];
+  const old = [...document.querySelectorAll('#names input')].map(i => i.dataset.edited ? i.value : '');   // keep only typed names
+  $('names').innerHTML = sides.flat().map((lab, i) =>
+    `<div class="name"><i style="background:${COLORS[i]}"></i><span>${lab}</span>` +
+    `<input type="text" data-i="${i}" maxlength="24" aria-label="Tên người chơi ${lab}" value="${esc(old[i] || defaults[i])}"${old[i] ? ' data-edited="1"' : ''} oninput="this.dataset.edited=1"></div>`).join('');
+}
+function setMode(n) {
+  S.players = n;
+  $('m2').setAttribute('aria-pressed', n === 2); $('m4').setAttribute('aria-pressed', n === 4);
+  renderNames();
+}
+$('m2').onclick = () => setMode(2);
+$('m4').onclick = () => setMode(4);
+
+async function chooseSource(source, label) {
+  if (S.running) return;
+  S.source = source; S.corners = null; S.lines = []; S.img = null;
+  $('start').disabled = true; setErr('');
+  $('srcinfo').textContent = label;
+  $('stagemsg').textContent = 'Đang đọc khung hình và dò sân…'; $('stagemsg').hidden = false;
+  drawCalib();
+  try {
+    const img = new Image();
+    img.src = '/api/frame?source=' + encodeURIComponent(source) + '&t=' + Date.now();
+    await img.decode();
+    if (S.source !== source) return;
+    S.img = img;
+    await loadCourt(null);
+    $('stagemsg').hidden = true; $('start').disabled = false;
+  } catch (e) { $('stagemsg').textContent = 'Không đọc được nguồn video'; setErr(e.message); }
+}
+
+async function loadCourt(corners) {
+  const source = S.source;
+  const r = await post('/api/court', { source, court: corners });
+  if (S.source !== source) return;
+  S.frameSize = r.frame_size;
+  if (r.found) { S.corners = r.corners; S.lines = r.lines; S.net = r.net; }
+  else {                                  // nothing detected: start from a plausible trapezoid
+    const [w, h] = r.frame_size;
+    S.corners = [[w * .33, h * .5], [w * .67, h * .5], [w * .75, h * .93], [w * .25, h * .93]]; S.lines = []; S.net = null;
+    return loadCourt(S.corners);
+  }
+  const sc = r.score;
+  $('fit').textContent = sc == null ? '—' : Math.round(sc * 100) + '%';
+  $('fit').style.color = sc == null ? '' : sc >= .85 ? 'var(--accent)' : sc >= .6 ? 'var(--warn)' : 'var(--bad)';
+  $('courthint').textContent = sc != null && sc >= .85
+    ? 'Vạch đỏ đã trùng vạch sân. Có thể kéo các chấm tròn để chỉnh thêm.'
+    : 'Vạch đỏ chưa trùng vạch sân: kéo 4 chấm tròn tới 4 góc ngoài cùng của sân (vạch biên đôi).';
+  drawCalib();
+}
+$('auto').onclick = () => S.source && !S.running && loadCourt(null).catch(e => setErr(e.message));
+
+// calibration canvas: frame + projected court + 4 draggable corners
+const cv = $('calib'), cx = cv.getContext('2d');
+function fitRect() {            // where the frame sits inside the 16:9 stage (object-fit: contain)
+  const r = cv.getBoundingClientRect(), [w, h] = S.frameSize || [16, 9];
+  const k = Math.min(r.width / w, r.height / h);
+  return { k, ox: (r.width - w * k) / 2, oy: (r.height - h * k) / 2, cw: r.width, ch: r.height };
+}
+function drawCalib() {
+  const dpr = window.devicePixelRatio || 1, r = cv.getBoundingClientRect();
+  cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
+  cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, r.width, r.height);
+  if (!S.img || !S.frameSize) return;
+  const f = fitRect(), [w, h] = S.frameSize, P = p => [f.ox + p[0] * f.k, f.oy + p[1] * f.k];
+  cx.drawImage(S.img, f.ox, f.oy, w * f.k, h * f.k);
+  cx.lineWidth = 2; cx.strokeStyle = '#ff3b3b';
+  for (const l of S.lines) { cx.beginPath(); cx.moveTo(...P([l[0], l[1]])); cx.lineTo(...P([l[2], l[3]])); cx.stroke(); }
+  if (S.net) { cx.setLineDash([6, 5]); cx.strokeStyle = '#ffffff'; cx.beginPath(); cx.moveTo(...P([S.net[0], S.net[1]])); cx.lineTo(...P([S.net[2], S.net[3]])); cx.stroke(); cx.setLineDash([]); }
+  if (S.corners) {
+    cx.strokeStyle = '#ffe628'; cx.lineWidth = 1.5; cx.beginPath();
+    S.corners.forEach((c, i) => { const p = P(c); i ? cx.lineTo(...p) : cx.moveTo(...p); }); cx.closePath(); cx.stroke();
+    ['Xa trái', 'Xa phải', 'Gần phải', 'Gần trái'].forEach((lab, i) => {
+      const [x, y] = P(S.corners[i]);
+      cx.beginPath(); cx.arc(x, y, 9, 0, 7); cx.fillStyle = 'rgba(255,230,40,.9)'; cx.fill(); cx.lineWidth = 2; cx.strokeStyle = '#111'; cx.stroke();
+      cx.font = '600 12px system-ui'; cx.fillStyle = '#fff'; cx.strokeStyle = 'rgba(0,0,0,.8)'; cx.lineWidth = 3;
+      const tx = x + (i === 0 || i === 3 ? -12 - cx.measureText(lab).width : 12), ty = y + (i < 2 ? -10 : 18);
+      cx.strokeText(lab, tx, ty); cx.fillText(lab, tx, ty);
+    });
+  }
+}
+let drag = -1;
+cv.addEventListener('pointerdown', e => {
+  if (!S.corners || S.running) return;
+  const f = fitRect(), r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  let best = -1, bd = 26;
+  S.corners.forEach((c, i) => { const d = Math.hypot(f.ox + c[0] * f.k - x, f.oy + c[1] * f.k - y); if (d < bd) { bd = d; best = i; } });
+  if (best >= 0) { drag = best; cv.setPointerCapture(e.pointerId); }
+});
+cv.addEventListener('pointermove', e => {
+  if (drag < 0) return;
+  const f = fitRect(), r = cv.getBoundingClientRect(), [w, h] = S.frameSize;
+  S.corners[drag] = [Math.max(0, Math.min(w, (e.clientX - r.left - f.ox) / f.k)), Math.max(0, Math.min(h, (e.clientY - r.top - f.oy) / f.k))];
+  S.lines = []; S.net = null; drawCalib();
+});
+const endDrag = () => { if (drag < 0) return; drag = -1; loadCourt(S.corners).catch(e => setErr(e.message)); };
+cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
+window.addEventListener('resize', () => { if (!S.running) drawCalib(); });
+
+$('sample').onchange = e => { if (e.target.value) { $('url').value = ''; chooseSource(e.target.value, 'Video mẫu: ' + e.target.selectedOptions[0].textContent); } };
+$('url').onchange = e => { const v = e.target.value.trim(); if (v) { $('sample').value = ''; chooseSource(v, 'Luồng trực tiếp: ' + v); } };
+$('pick').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  setErr(''); $('srcinfo').textContent = 'Đang tải lên ' + f.name + '…';
+  try {
+    const fd = new FormData(); fd.append('file', f);
+    const r = await api('/api/uploads', { method: 'POST', body: fd });
+    $('sample').value = ''; $('url').value = '';
+    chooseSource(r.source, 'Đã tải lên: ' + f.name);
+  } catch (err) { $('srcinfo').textContent = 'Tải lên thất bại'; setErr(err.message); }
+  e.target.value = '';
+};
+
+// ------------------------------------------------------------------ session
+function setRunning(on) {
+  S.running = on;
+  $('start').disabled = on || !S.source; $('stop').disabled = !on;
+  for (const el of document.querySelectorAll('#sample, #url, #pick, #m2, #m4, #auto, #names input, #loop')) el.disabled = on;
+  $('calib').hidden = on; if (!on) { stopVideo(); $('live').hidden = true; } $('state').hidden = !on; $('delay').hidden = !on; $('stagehint').hidden = on;
+  if (!on) { $('live').removeAttribute('src'); drawCalib(); }
+}
+// ------------------------------------------------------------------ preview
+// H.264 over fetch + Media Source Extensions: ~1-2 Mbit/s. Browsers without it (iPhone), or any
+// failure, get the MJPEG picture instead (~36 Mbit/s).
+let stopVideo = () => {};
+function playMjpeg(s) {
+  $('livev').hidden = true; $('live').hidden = false;
+  $('live').onload = () => { $('stagemsg').hidden = true; };
+  $('live').src = s.preview;
+}
+function playPreview(s) {
+  stopVideo();
+  const mime = `video/mp4; codecs="${s.video_codec}"`, MS = window.MediaSource;
+  if (!s.video || !MS || !MS.isTypeSupported(mime)) return playMjpeg(s);
+  const v = $('livev'), ms = new MS(), ac = new AbortController();
+  let over = false, shown = false;
+  const url = URL.createObjectURL(ms);
+  const end = () => { if (over) return; over = true; ac.abort(); clearInterval(timer); v.onplaying = v.onerror = null; v.pause(); v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); v.hidden = true; };
+  const fail = () => { if (over) return; end(); if (S.running) playMjpeg(s); };
+  stopVideo = end;
+  v.onplaying = () => { shown = true; $('stagemsg').hidden = true; };
+  v.onerror = fail;
+  $('live').hidden = true; v.hidden = false; v.src = url;
+  // stay near the live edge: a little faster when behind, a jump when far behind or at a hole
+  const timer = setInterval(() => {
+    const b = v.buffered; if (!b.length) return;
+    const edge = b.end(b.length - 1), start = b.start(b.length - 1), behind = edge - v.currentTime;
+    if (v.currentTime < start || behind > 4) v.currentTime = Math.max(start, edge - 1);
+    v.playbackRate = behind > 1.6 ? 1.1 : behind < 0.35 ? 0.95 : 1;
+    if (v.paused && behind > 0.6) v.play().catch(() => {});
+  }, 250);
+  ms.addEventListener('sourceopen', async () => {
+    try {
+      const sb = ms.addSourceBuffer(mime);
+      const idle = () => sb.updating ? new Promise(r => sb.addEventListener('updateend', r, { once: true })) : null;
+      const r = await fetch(s.video, { signal: ac.signal, cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const rd = r.body.getReader();
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (over) return;
+        if (done) break;
+        await idle(); sb.appendBuffer(value); await idle();
+        if (sb.buffered.length && v.currentTime - sb.buffered.start(0) > 20) { sb.remove(0, v.currentTime - 8); await idle(); }
+      }
+      if (!shown) fail();
+    } catch (e) { fail(); }
+  }, { once: true });
+}
+function setState(text, live) { $('state').innerHTML = `<span class="dot ${live ? 'live' : ''}"></span>${text}`; }
+
+$('start').onclick = async () => {
+  setErr('');
+  const names = [...document.querySelectorAll('#names input')].map(i => i.value.trim() || 'P' + (+i.dataset.i + 1));
+  S.hits.clear(); S.calls.clear(); S.spots = []; S.trail = []; S.last = null;
+  renderFeed(); renderCalls(); renderLast();
+  try {
+    $('start').disabled = true;
+    const s = await post('/api/sessions', { source: S.source, players: S.players, names, court: S.corners, loop: $('loop').checked });
+    S.session = s; setRunning(true); setState('Đang khởi động…', false);
+    $('stagemsg').textContent = 'Đang nạp mô hình…'; $('stagemsg').hidden = false;
+    playPreview(s);
+    const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + s.ws);
+    S.ws = ws;
+    ws.onmessage = ev => onMessage(JSON.parse(ev.data));
+    ws.onclose = () => { if (S.ws === ws && S.running) finish('Đã kết thúc'); };
+    $('snippet').textContent = snippet(s);
+  } catch (e) { setErr(e.message); $('start').disabled = false; }
+};
+$('stop').onclick = async () => {
+  if (S.session) { try { await api('/api/sessions/' + S.session.id, { method: 'DELETE' }); } catch (e) {} }
+  finish('Đã dừng');
+};
+function finish(text) {
+  const ws = S.ws; S.ws = null; if (ws) ws.close();
+  setRunning(false); $('stagemsg').hidden = true; S.session = null;
+  $('srcinfo').textContent = text + ' · có thể chỉnh lại và chạy tiếp.';
+}
+
+function onMessage(m) {
+  if (m.type === 'hello') {
+    S.info = m; $('p-dev').textContent = (m.device || '—').toUpperCase();
+    if (m.latency_s) $('delay').textContent = 'Kết quả trễ ' + m.latency_s + ' s so với hình';
+    if (m.names) { S.names = m.names; }
+    if (m.status === 'running') { S.hits.clear(); S.calls.clear(); S.spots = []; S.trail = []; renderFeed(); renderCalls(); }   // a looped file starts over
+  } else if (m.type === 'status') {
+    const map = { starting: 'Đang khởi động…', calibrating: 'Đang dò sân…', running: 'TRỰC TIẾP', finished: 'Đã kết thúc', stopped: 'Đã dừng', error: 'Lỗi' };
+    setState(map[m.status] || m.status, m.status === 'running');
+    if (m.status === 'calibrating') $('stagemsg').textContent = 'Đang dò sân và nạp mô hình…';
+    if (m.status === 'error') { setErr(m.error); finish('Lỗi'); }
+    if (m.status === 'finished' || m.status === 'stopped') finish(map[m.status]);
+  } else if (m.type === 'highlight') {
+    loadHighlights();
+  } else if (m.type === 'challenge') {
+    S.calls.set(m.id, m); renderCalls(); loadLibrary();
+  } else if (m.type === 'update') {
+    S.last = m;
+    for (const ev of m.events) {
+      if (ev.type === 'landing') { S.calls.set(ev.id, ev); renderCalls(); continue; }
+      if (ev.type === 'hit_removed') { S.hits.delete(ev.id); S.spots = [...S.hits.values()].sort((x, y) => x.frame - y.frame).map(h => h.court_xy); continue; }
+      if (ev.type === 'hit') S.spots.push(ev.court_xy);
+      S.hits.set(ev.id, ev);
+    }
+    if (m.events.length) { S.lastEvent = m.events[m.events.length - 1]; renderFeed(); }
+    S.trail.push(m.players.map(p => p.valid ? p.court_xy : null)); if (S.trail.length > 45) S.trail.shift();
+    dirty = true;
+  }
+}
+
+// ------------------------------------------------------------------ rendering (throttled to animation frames)
+let dirty = false, lastJson = 0;
+function renderLast() {
+  const m = S.last;
+  $('t-time').textContent = fmtTime(m ? m.time_s : 0);
+  $('t-hits').textContent = m ? m.n_hits : 0;
+  speedTarget = m && m.last_speed_kmh != null ? m.last_speed_kmh : null;
+  if (speedTarget == null) { speedShown = null; $('t-speed').textContent = '—'; }
+  $('t-max').innerHTML = m && m.max_speed_kmh != null ? Math.round(m.max_speed_kmh) + '<small>km/h</small>' : '—';
+  $('t-rally').textContent = m ? m.rally + 1 : 1;
+  if (m) {
+    const top = Math.max(20, ...m.players.map(p => p.distance_m)) * 1.1;
+    $('bars').innerHTML = m.players.map((p, i) =>
+      `<div class="bar"><div class="top"><span><span class="dot" style="background:${COLORS[i]}"></span>${esc(p.name)}</span><b>${p.distance_m.toFixed(1)}</b></div>` +
+      `<div class="track"><div class="fill" style="width:${(p.distance_m / top * 100).toFixed(1)}%;background:${COLORS[i]}"></div></div></div>`).join('');
+    const pf = m.perf || {};
+    $('p-ms').textContent = pf.analysis_ms != null ? pf.analysis_ms + ' ms' : '—';
+    $('p-fps').textContent = pf.max_fps != null ? pf.max_fps + ' fps' : '—';
+    $('p-in').textContent = pf.input_fps != null ? pf.input_fps + ' fps' : '—';
+    $('p-delay').textContent = pf.delay_s != null ? pf.delay_s + ' s' : '—';
+    const now = performance.now();
+    if (now - lastJson > 300) {
+      lastJson = now;
+      const { perf, type, ...shown } = m;
+      if (!shown.events.length && S.lastEvent) shown['// sự kiện gần nhất'] = S.lastEvent;
+      $('json').textContent = JSON.stringify(shown, (k, v) => Array.isArray(v) && v.every(x => typeof x === 'number') ? JSON.stringify(v) : v, 2).replace(/"(\[[^"]*\])"/g, '$1');
+    }
+  }
+  drawMap();
+}
+function renderFeed() {
+  const hits = [...S.hits.values()].sort((a, b) => b.frame - a.frame);
+  if (!hits.length) { $('feed').innerHTML = '<li class="empty" style="display:block;border:0">Chưa có cú đánh nào</li>'; return; }
+  $('feed').innerHTML = hits.slice(0, 60).map((h, i) =>
+    `<li><span class="n">#${hits.length - i}</span><span>${fmtTime(h.time_s)}</span>` +
+    `<span class="who"><i style="background:${COLORS[h.slot % 4]}"></i>${esc(h.player)}${h.shot ? ` <span style="color:var(--muted)">· ${SHOT_VI[h.shot]}</span>` : ''}${h.inferred ? '<span class="tag" title="Cú đánh được suy ra từ luật luân phiên">suy ra</span>' : ''}</span>` +
+    (h.speed_kmh != null ? `<span class="spd"${h.speed_provisional ? ' title="Tạm tính từ cú đánh kế tiếp chưa được xác nhận"' : ''}>${h.speed_provisional ? '≈ ' : ''}${Math.round(h.speed_kmh)} km/h</span>` : `<span class="spd wait">đang tính…</span>`) + `</li>`).join('');
+}
+// ---- challenge list + evidence dialog
+const LINE_VI = { sideline: 'vạch biên dọc', baseline: 'vạch cuối sân', net: 'lưới' };
+function callText(c) {
+  const sure = c.confident && !c.estimated, cm = (Math.abs(c.margin_m) * 100).toFixed(c.refined ? 1 : 0);
+  const unc = `(±${(c.uncertainty_m * 100).toFixed(c.refined ? 1 : 0)} cm)`;
+  const where = c.line === 'net'
+    ? (c.call === 'in' ? `qua lưới ${cm} cm, rơi trong sân đối phương ${unc}` : `cầu không qua lưới: rơi bên sân người đánh, cách lưới ${cm} cm ${unc}`)
+    : `${c.call === 'in' ? 'trong' : 'ngoài'} ${LINE_VI[c.line]} ${cm} cm ${unc}`;
+  const px = c.method === 'line' ? ` · ${Math.abs(c.margin_px).toFixed(1)} px ±${c.uncertainty_px.toFixed(1)}` : '';
+  return { label: (c.call === 'in' ? 'IN' : 'OUT') + (sure ? '' : ' ?'), cls: sure ? c.call : 'unsure',
+           where: where + px + (c.estimated ? ' · điểm rơi ước lượng' : !c.confident ? (c.on_line ? ' · cầu đè lên vạch trên ảnh' : ' · sát vạch, chưa chắc chắn') : '') };
+}
+function renderCalls() {
+  const calls = [...S.calls.values()].sort((a, b) => b.frame - a.frame);
+  if (!calls.length) { $('calls').innerHTML = '<li class="empty" style="border:0">Mỗi khi cầu chạm sân, kết quả in/out kèm ảnh và video minh chứng sẽ hiện ở đây</li>'; return; }
+  $('calls').innerHTML = calls.map(c => { const t = callText(c); return `<li><button data-id="${c.id}" ${c.video ? '' : 'disabled'}>` +
+    `<span class="call ${t.cls}">${t.label}</span><span><div class="d1">${fmtTime(c.time_s)} · cú đánh của ${esc(c.player)}</div>` +
+    `<div class="d2">${t.where}${c.video ? ' · xem minh chứng ▸' : ' · đang dựng minh chứng…'}</div></span></button></li>`; }).join('');
+}
+let shown = null, library = [], highlights = [];
+const SHOT_VI = { serve: 'Giao cầu', smash: 'Smash', clear: 'Phông cầu', drop: 'Bỏ nhỏ', drive: 'Tạt cầu', net: 'Lưới', lift: 'Đẩy cao' };
+async function loadHighlights() {
+  try { highlights = await api('/api/highlights'); } catch (e) { return; }
+  $('hl-n').textContent = highlights.length ? `· ${highlights.length} đã lưu` : '';
+  $('hl').innerHTML = highlights.length ? highlights.map((h, i) => { const when = new Date(h.saved_at * 1000).toLocaleString('vi-VN'), shot = SHOT_VI[h.shot] || 'Pha bóng hay';
+    return `<button class="shot" data-i="${i}" aria-label="${shot}, ${esc(h.player)}, ${when}"><img loading="lazy" src="${h.image}" alt="">` +
+      `<span class="cap"><span class="call unsure">▶</span><span><div class="d1">${shot} · ${Math.round(h.speed_kmh)} km/h</div>` +
+      `<div class="d2">${esc(h.player)} · ${fmtTime(h.time_s)}</div><div class="d2">${esc(h.source || '')} · ${when}</div></span></span></button>`; }).join('')
+    : '<div class="empty">Chưa có highlight nào</div>';
+}
+$('hl').onclick = e => {
+  const b = e.target.closest('button[data-i]'); if (!b) return;
+  const h = highlights[+b.dataset.i]; shown = { ...h, kind_: 'highlight' };
+  $('proof-h').textContent = `${SHOT_VI[h.shot] || 'Pha bóng hay'} · ${Math.round(h.speed_kmh)} km/h`;
+  $('proof-p').textContent = `${h.source ? h.source + ' · ' : ''}${fmtTime(h.time_s)} · ${h.player}. Loại cú đánh và tốc độ là ước lượng từ một camera.`;
+  $('proof-v').src = h.video; $('proof-i').src = h.image; $('dl-v').href = h.video; $('dl-i').href = h.image;
+  showTab(true); $('proof').showModal(); $('proof-v').play().catch(() => {});
+};
+function openProof(c) {
+  if (!c || !c.video) return;
+  const t = callText(c); shown = c;
+  $('proof-h').textContent = `${t.label} · Challenge #${c.id + 1}`;
+  $('proof-p').textContent = `${c.source ? c.source + ' · ' : ''}${fmtTime(c.time_s)} · cú đánh của ${c.player} · ${t.where}. Ước lượng từ một camera, chỉ mang tính tham khảo.`;
+  $('proof-v').src = c.video; $('proof-i').src = c.image; $('dl-v').href = c.video; $('dl-i').href = c.image;
+  showTab(true); $('proof').showModal(); $('proof-v').play().catch(() => {});
+}
+$('calls').onclick = e => { const b = e.target.closest('button[data-id]'); if (b) openProof(S.calls.get(+b.dataset.id)); };
+async function loadLibrary() {
+  try { library = await api('/api/challenges'); } catch (e) { return; }
+  $('lib-n').textContent = library.length ? `· ${library.length} đã lưu` : '';
+  $('lib').innerHTML = library.length ? library.map((c, i) => { const t = callText(c), when = new Date(c.saved_at * 1000).toLocaleString('vi-VN');
+    return `<button class="shot" data-i="${i}" aria-label="${t.label}, ${esc(c.player)}, ${when}"><img loading="lazy" src="${c.image}" alt="">` +
+      `<span class="cap"><span class="call ${t.cls}">${t.label}</span><span><div class="d1">${esc(c.player)} · ${fmtTime(c.time_s)}</div>` +
+      `<div class="d2">${t.where}</div><div class="d2">${esc(c.source || '')} · ${when}</div></span></span></button>`; }).join('')
+    : '<div class="empty">Chưa có Challenge nào được lưu</div>';
+}
+$('lib').onclick = e => { const b = e.target.closest('button[data-i]'); if (b) openProof(library[+b.dataset.i]); };
+$('proof-del').onclick = async () => {
+  if (shown && shown.kind_ === 'highlight') {
+    if (!confirm('Xoá highlight này khỏi máy chủ?')) return;
+    try { await api(`/api/highlights/${shown.session}/${shown.run}/${shown.number}`, { method: 'DELETE' }); } catch (e) { setErr(e.message); }
+    $('proof').close(); loadHighlights(); return;
+  }
+  if (!shown || !confirm('Xoá Challenge này cùng ảnh và video của nó khỏi máy chủ?')) return;
+  try { await api(`/api/challenges/${shown.session}/${shown.run}/${shown.id + 1}`, { method: 'DELETE' }); } catch (e) { setErr(e.message); }
+  for (const [k, v] of S.calls) if (v.session === shown.session && v.run === shown.run && v.id === shown.id) S.calls.delete(k);
+  $('proof').close(); renderCalls(); loadLibrary();
+};
+function showTab(video) {
+  $('proof-v').hidden = !video; $('proof-i').hidden = video;
+  $('tab-v').setAttribute('aria-pressed', video); $('tab-i').setAttribute('aria-pressed', !video);
+  if (!video) $('proof-v').pause();
+}
+$('tab-v').onclick = () => showTab(true); $('tab-i').onclick = () => showTab(false);
+$('proof-x').onclick = () => $('proof').close();
+$('proof').addEventListener('close', () => $('proof-v').pause());
+
+function drawMap() {
+  const c = $('map'), g = c.getContext('2d'), pad = 30;
+  const k = Math.min((c.width - 2 * pad) / COURT_W, (c.height - 2 * pad) / COURT_L);
+  const ox = (c.width - COURT_W * k) / 2, oy = (c.height - COURT_L * k) / 2, P = p => [ox + p[0] * k, oy + p[1] * k];
+  g.clearRect(0, 0, c.width, c.height);
+  g.fillStyle = '#1d6b4a'; g.fillRect(ox - 8, oy - 8, COURT_W * k + 16, COURT_L * k + 16);
+  g.strokeStyle = 'rgba(255,255,255,.85)'; g.lineWidth = 1.2;
+  const L = (a, b) => { g.beginPath(); g.moveTo(...P(a)); g.lineTo(...P(b)); g.stroke(); };
+  for (const y of [0, .76, NET_Y - 1.98, NET_Y + 1.98, COURT_L - .76, COURT_L]) L([0, y], [COURT_W, y]);
+  for (const x of [0, .46, COURT_W - .46, COURT_W]) L([x, 0], [x, COURT_L]);
+  L([COURT_W / 2, 0], [COURT_W / 2, NET_Y - 1.98]); L([COURT_W / 2, NET_Y + 1.98], [COURT_W / 2, COURT_L]);
+  g.lineWidth = 3; g.strokeStyle = '#fff'; L([-.25, NET_Y], [COURT_W + .25, NET_Y]);
+  g.font = '11px system-ui'; g.fillStyle = 'rgba(255,255,255,.65)'; g.textAlign = 'center';
+  g.fillText('xa camera', c.width / 2, oy - 14); g.fillText('gần camera', c.width / 2, oy + COURT_L * k + 22);
+  g.fillStyle = '#ffe628';
+  for (const s of S.spots.slice(-14)) { const [x, y] = P(s); g.beginPath(); g.arc(x, y, 3, 0, 7); g.fill(); }
+  const n = S.last ? S.last.players.length : 0;
+  for (let i = 0; i < n; i++) {
+    g.strokeStyle = COLORS[i]; g.globalAlpha = .55; g.lineWidth = 2; g.beginPath(); let pen = false;
+    for (const fr of S.trail) { const p = fr[i]; if (!p) { pen = false; continue; } const q = P(p); pen ? g.lineTo(...q) : g.moveTo(...q); pen = true; }
+    g.stroke(); g.globalAlpha = 1;
+    const p = S.last.players[i]; if (!p.valid) continue;
+    const [x, y] = P([Math.max(-1, Math.min(COURT_W + 1, p.court_xy[0])), Math.max(-1, Math.min(COURT_L + 1, p.court_xy[1]))]);
+    g.beginPath(); g.arc(x, y, 7, 0, 7); g.fillStyle = COLORS[i]; g.fill(); g.lineWidth = 2; g.strokeStyle = '#fff'; g.stroke();
+  }
+}
+// the speed tile glides to each new value instead of jumping (about 0.3 s)
+let speedTarget = null, speedShown = null, speedText = '';
+function stepSpeed() {
+  if (speedTarget == null) return;
+  speedShown = speedShown == null || Math.abs(speedTarget - speedShown) < 1 || matchMedia('(prefers-reduced-motion: reduce)').matches
+    ? speedTarget : speedShown + (speedTarget - speedShown) * 0.2;
+  const text = Math.round(speedShown) + '<small>km/h</small>';
+  if (text !== speedText) { speedText = text; $('t-speed').innerHTML = text; }
+}
+(function loop() { if (dirty) { dirty = false; renderLast(); } stepSpeed(); requestAnimationFrame(loop); })();
+
+function snippet(s) {
+  const base = location.origin, wsb = base.replace(/^http/, 'ws');
+  return `# 1) tạo phiên phân tích cho một nguồn video
+curl -X POST ${base}/api/sessions -H 'Content-Type: application/json' \\
+     -d '{"source": "rtsp://camera/stream", "players": 2, "names": ["An", "Bình"]}'
+
+# 2) nhận kết quả từng khung hình
+wscat -c ${wsb}${s.ws}
+
+# 3) hình có lớp phủ: H.264 (1-2 Mbit/s) hoặc MJPEG (nặng hơn ~20 lần, xem được ở mọi nơi)
+${base}${s.video || ''}
+${base}${s.preview}
+
+# hoặc nhúng thẳng vào Python:
+from badminton_analytics import LiveAnalyzer
+live = LiveAnalyzer((1920, 1080), fps=30, court="court.json", names=["An", "Bình"])
+for frame in camera:
+    update = live.push(frame)      # None trong ${s.latency_frames || 39} khung hình đầu
+    if update: send(update.to_dict())`;
+}
+
+// ------------------------------------------------------------------ boot
+(async function boot() {
+  setMode(2); drawMap(); loadLibrary(); loadHighlights();
+  try {
+    const h = await api('/api/health');
+    $('health').innerHTML = `<span class="dot ok"></span>máy chủ sẵn sàng · <b>${h.device.toUpperCase()}</b> · v${h.version}`;
+    $('p-dev').textContent = h.device.toUpperCase();
+    const samples = await api('/api/samples');
+    $('sample').innerHTML = '<option value="">— chọn —</option>' + samples.map(s => `<option value="${esc(s.source)}">${esc(s.name)}</option>`).join('');
+    if (samples.length) { $('sample').value = samples[0].source; chooseSource(samples[0].source, 'Video mẫu: ' + samples[0].name); }
+    else $('sample').innerHTML = '<option value="">(máy chủ chưa có video mẫu)</option>';
+  } catch (e) { $('health').innerHTML = '<span class="dot" style="background:var(--bad)"></span>không kết nối được máy chủ'; setErr(e.message); }
+})();
+</script>
+</body>
+</html>

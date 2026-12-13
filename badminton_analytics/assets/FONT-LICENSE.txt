@@ -1,0 +1,3 @@
+DejaVuSans-Bold.ttf is part of the DejaVu fonts (https://dejavu-fonts.github.io/), redistributed
+unchanged under the DejaVu Fonts License (Bitstream Vera Fonts Copyright + Arev Fonts Copyright;
+free to use, copy, merge, publish and distribute). Full text: https://dejavu-fonts.github.io/License.html

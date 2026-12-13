@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "badminton-analytics"
+version = "0.9.1"
+description = "Badminton analytics from a fixed camera: players, shuttle, hits, shuttle speed, distance - offline and live"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.1",
+    "ultralytics>=8.3",
+    "opencv-python>=4.8",
+    "numpy",
+    "scipy",
+    "pillow",
+    "onnx",
+]
+
+[project.optional-dependencies]
+server = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "python-multipart"]
+video = ["imageio-ffmpeg"]
+dev = ["pytest", "httpx"]
+
+[project.scripts]
+badminton-analytics = "badminton_analytics.cli:main"
+
+[tool.setuptools]
+packages = ["badminton_analytics"]
+
+[tool.setuptools.package-data]
+badminton_analytics = ["web/*.html", "assets/*.ttf", "assets/*.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

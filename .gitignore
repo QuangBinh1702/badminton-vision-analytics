@@ -1,0 +1,12 @@
+__pycache__/
+*.egg-info/
+build/
+dist/
+weights/
+samples/
+*_cache.pkl
+*_analysed.mp4
+*_stats.json
+*_court_check.jpg
+.pytest_cache/
+badminton_data/

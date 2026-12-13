@@ -1,0 +1,12 @@
+# pip install -e ".[server,video]" is the supported way; this file mirrors it.
+torch>=2.1
+ultralytics>=8.3
+opencv-python>=4.8
+numpy
+scipy
+pillow
+onnx
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart
+imageio-ffmpeg
