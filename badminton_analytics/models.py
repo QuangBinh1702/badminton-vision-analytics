@@ -86,7 +86,9 @@ def ensure_weights(path=None, log=print) -> str:
 
 class YoloDetector:
     """Default person detector (Ultralytics YOLO11n, COCO class 0). Any callable
-    frame_bgr -> (boxes xyxy (N, 4), confidences (N,)) can be used in its place."""
+    frame_bgr -> (boxes xyxy (N, 4), confidences (N,)) can be used in its place.
+    Custom detectors may also expose detect_local(crop) with the same return
+    format, in crop coordinates, to opt into missing-player searches."""
 
     def __init__(self, weights: str, device=None, imgsz: int = 960, conf: float = 0.25):
         from ultralytics import YOLO
@@ -95,6 +97,14 @@ class YoloDetector:
 
     def __call__(self, frame_bgr):
         return detect_people(self.model, frame_bgr, conf=self.conf, imgsz=self.imgsz, device=self.device)
+
+    def detect_candidates(self, frame_bgr):
+        """Include weak proposals from the same forward pass for recovery only."""
+        return detect_people(self.model, frame_bgr, conf=min(self.conf, 0.10), imgsz=self.imgsz, device=self.device)
+
+    def detect_local(self, crop):
+        """Second look at a missing player. SlotTracker verifies each proposal by appearance."""
+        return detect_people(self.model, crop, conf=min(self.conf, 0.15), imgsz=min(self.imgsz, 384), device=self.device)
 
 
 @dataclass

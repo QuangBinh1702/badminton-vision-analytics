@@ -247,7 +247,7 @@ class Session:
                     raise RuntimeError("no frames could be read from the source")
                 court, score = Court.detect(calib)
 
-        models = load_models(self.cfg["weights"], self.cfg["device"])
+        models = load_models(self.cfg["weights"], self.cfg["device"], yolo=self.cfg.get("yolo"))
         source_fps, step = fps, analysis_step(fps)
         fps = fps / step                     # 50/60 fps sources are analysed at 25/30 fps
         pw = min(req.preview_width, wh[0])
@@ -346,7 +346,7 @@ class Session:
 
 
 def create_app(samples=None, weights=None, device=None, uploads=None, allow_local_paths=False, max_sessions=2,
-               data="badminton_data"):
+               data="badminton_data", yolo=None):
     """samples: directory of demo videos offered on the page. uploads: where uploaded files go
     (default: a temp dir). allow_local_paths: let API callers open any file path on this machine.
     data: directory where challenge evidence is kept (the library shown on the page)."""
@@ -364,7 +364,7 @@ def create_app(samples=None, weights=None, device=None, uploads=None, allow_loca
     app = FastAPI(title="Badminton Analytics", version=__version__, lifespan=lifespan)
     library = os.path.join(os.path.abspath(data), "challenges")
     os.makedirs(library, exist_ok=True)
-    cfg = dict(weights=weights, device=pick_device(device), library=library)
+    cfg = dict(weights=weights, device=pick_device(device), library=library, yolo=yolo)
     samples = os.path.abspath(samples) if samples else None
     uploads = os.path.abspath(uploads) if uploads else tempfile.mkdtemp(prefix="badminton_uploads_")
     os.makedirs(uploads, exist_ok=True)

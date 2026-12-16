@@ -74,28 +74,38 @@ class Appearance:
 
     def __init__(self, reid_path=None, device=None):
         self.net, self.gpu = None, None
+        ref = None
         if reid_path and os.path.exists(reid_path):
+            blob = np.random.default_rng(0).random((2, 3, 256, 128), dtype=np.float32)
+            lvl = cv2.getLogLevel() if hasattr(cv2, "getLogLevel") and hasattr(cv2, "setLogLevel") else None
             try:
-                self.net = cv2.dnn.readNetFromONNX(reid_path)
+                if lvl is not None:
+                    cv2.setLogLevel(0)
+                net = cv2.dnn.readNetFromONNX(reid_path)
+                net.setInput(blob)
+                ref = net.forward()
+                self.net = net
             except cv2.error:
-                self.net = None
-        if self.net is not None and str(device or "").startswith("cuda"):
-            try:
-                self._load_gpu(reid_path, device)
-            except Exception:              # anything unexpected: OpenCV on the CPU, same numbers
-                self.gpu = None
+                self.net, ref = None, None
+            finally:
+                if lvl is not None:
+                    cv2.setLogLevel(lvl)
+            if str(device or "").startswith("cuda") or self.net is None:
+                try:
+                    self._load_torch(reid_path, device or "cpu", blob, ref)
+                except Exception:
+                    self.gpu = None
 
-    def _load_gpu(self, path, device):
+    def _load_torch(self, path, device, blob, ref=None):
         import torch
         from .onnx_torch import OnnxTorch
-        gpu = OnnxTorch(path, device)
-        blob = np.random.default_rng(0).random((2, 3, 256, 128), dtype=np.float32)
-        self.net.setInput(blob)
-        ref = self.net.forward()
-        got = gpu(torch.from_numpy(blob).to(device)).cpu().numpy()
-        if got.shape != ref.shape or float(np.abs(got - ref).max()) > 1e-3:
-            raise ValueError("GPU re-identification differs from OpenCV")
-        self.gpu = gpu
+        torch_net = OnnxTorch(path, device)
+        got = torch_net(torch.from_numpy(blob).to(device)).cpu().numpy()
+        if ref is not None and (got.shape != ref.shape or float(np.abs(got - ref).max()) > 1e-3):
+            raise ValueError("PyTorch re-identification differs from OpenCV")
+        if got.ndim != 2 or got.shape[0] != len(blob):
+            raise ValueError("unexpected re-identification output shape")
+        self.gpu = torch_net
 
     def _forward_gpu(self, blob):
         import torch
@@ -104,7 +114,7 @@ class Appearance:
     def __call__(self, frame, boxes):
         """-> list of unit vectors (None for an empty crop)."""
         hists = [_parts_hist(frame, b) for b in boxes]
-        if self.net is None or not len(boxes):
+        if (self.net is None and self.gpu is None) or not len(boxes):
             return hists
         return self._with_net(frame, boxes, hists)
 
@@ -118,16 +128,20 @@ class Appearance:
         if self.gpu is not None:
             try:
                 emb = self._forward_gpu(blob)
-            except Exception:                  # e.g. out of GPU memory: OpenCV from now on
+            except Exception:                  # e.g. out of GPU memory: fall back to OpenCV or colours
                 self.gpu = None
-        if emb is None:
+        if emb is None and self.net is not None:
             self.net.setInput(blob)
             threads = cv2.getNumThreads()      # Ultralytics sets OpenCV to 1 thread: 3x slower here
             cv2.setNumThreads(3)
             try:
                 emb = self.net.forward()
+            except cv2.error:
+                self.net = None
             finally:
                 cv2.setNumThreads(threads)
+        if emb is None:
+            return hists
         out = list(hists)
         for k, i in enumerate(ok):
             e = emb[k] / max(float(np.linalg.norm(emb[k])), 1e-9)
@@ -156,6 +170,89 @@ def detect_people(model, frame, conf=0.25, imgsz=960, device=None):
     return r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()
 
 
+def court_roi(court, frame_shape):
+    """Image crop (x0, y0, x1, y1) around `court` with room for players stepping out and jumping,
+    or None when the court already fills almost the whole frame (or is hidden)."""
+    if court is None or getattr(court, "hidden", False):
+        return None
+    fh, fw = frame_shape[:2]
+    cache = getattr(court, "_roi_cache", None)
+    if cache is not None and (fh, fw) in cache:
+        return cache[(fh, fw)]
+    # Project outer floor margin while guarding against points near/behind the horizon
+    floor_pts = np.float64([[-1.5, -2.0], [W + 1.5, -2.0], [W + 1.5, L + 2.5], [-1.5, L + 2.5]])
+    hom = court.H @ np.c_[floor_pts, np.ones(len(floor_pts))].T
+    pts = [np.asarray(court.img_corners, np.float64)]
+    valid_w = hom[2] > 0.1
+    if valid_w.any():
+        pts.append((hom[:2, valid_w] / hom[2, valid_w]).T)
+    all_pts = np.concatenate(pts, axis=0)
+    x0, y0 = all_pts.min(axis=0)
+    x1, y1 = all_pts.max(axis=0)
+    cw, ch = max(1.0, x1 - x0), max(1.0, y1 - y0)
+    pad_x = max(0.08 * cw, 0.04 * fw)
+    pad_top = max(0.28 * ch, 0.16 * fh)        # headroom for jump smashes behind the far baseline
+    pad_bot = max(0.08 * ch, 0.04 * fh)
+    rx0 = max(0, int(np.floor(x0 - pad_x)))
+    ry0 = max(0, int(np.floor(y0 - pad_top)))
+    rx1 = min(fw, int(np.ceil(x1 + pad_x)))
+    ry1 = min(fh, int(np.ceil(y1 + pad_bot)))
+    if rx1 - rx0 < 64 or ry1 - ry0 < 64 or (rx1 - rx0) * (ry1 - ry0) >= 0.85 * fw * fh:
+        roi = None
+    else:
+        roi = (rx0, ry0, rx1, ry1)
+    if not hasattr(court, "_roi_cache"):
+        court._roi_cache = {}
+    court._roi_cache[(fh, fw)] = roi
+    return roi
+
+
+def detect_in_court(detector, frame_bgr, court=None):
+    """Run `detector` on the court ROI when smaller than the frame, shifting boxes back to frame px."""
+    roi = court_roi(court, frame_bgr.shape)
+    if roi is None:
+        return detector(frame_bgr)
+    return _detect_region(detector, frame_bgr, roi)
+
+
+def _detect_region(detector, frame_bgr, roi):
+    """Keep detector inputs contiguous, and always return full-image box coordinates."""
+    x0, y0, x1, y1 = roi
+    boxes, confs = detector(np.ascontiguousarray(frame_bgr[y0:y1, x0:x1]))
+    if len(boxes):
+        boxes = np.asarray(boxes, np.float64).copy()
+        boxes[:, [0, 2]] += x0
+        boxes[:, [1, 3]] += y0
+    return boxes, confs
+
+
+def _dedup_boxes(boxes, confs, indices, iou_thr=0.65, contain_thr=0.85):
+    """Suppress duplicate or nested partial boxes on the same person, keeping highest confidence."""
+    kept = []
+    for i in sorted(indices, key=lambda k: -confs[k]):
+        ax1, ay1, ax2, ay2 = boxes[i]
+        ai = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+        dup = False
+        for j in kept:
+            bx1, by1, bx2, by2 = boxes[j]
+            iw = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+            ih = max(0.0, min(ay2, by2) - max(ay1, by1))
+            if iw <= 0 or ih <= 0:
+                continue
+            inter = iw * ih
+            aj = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+            # Two partners lined up can have almost nested boxes. A head clearly
+            # above the foreground box is evidence of a second person.
+            separate = ay1 < by1 - 0.02 * (ay2 - ay1) and ay2 < by2 - 0.1 * (by2 - by1)
+            nested = inter > contain_thr * ai and not separate
+            if inter / max(ai + aj - inter, 1e-6) > iou_thr or nested:
+                dup = True
+                break
+        if not dup:
+            kept.append(i)
+    return kept
+
+
 class SlotTracker:
     # appearance similarity (dot product of Appearance vectors): measured on club doubles footage,
     # the same player is above ~0.65 nineteen times in twenty, a stranger below ~0.68 likewise
@@ -169,7 +266,8 @@ class SlotTracker:
     SETTLED = 20         # clear views of both before their looks are trusted to tell partners apart
 
     def __init__(self, n_players: int, court, margin_side=0.6, margin_back=2.0, keep_records=True, reacquire_after=15,
-                 fps=30.0, max_speed=6.0, enter_side=0.3, enter_back=0.8, appearance=None, reseed_s=4.0):
+                 fps=30.0, max_speed=6.0, enter_side=0.08, enter_back=0.10, appearance=None, reseed_s=4.0,
+                 local_detector=None):
         assert n_players in (2, 4)
         self.per_side = n_players // 2
         self.court = court
@@ -179,12 +277,18 @@ class SlotTracker:
         self.ms, self.mb = margin_side, margin_back
         self.es, self.eb = enter_side, enter_back
         self.appearance = appearance or Appearance()
+        self._has_reid = (getattr(self.appearance, "net", None) is not None
+                          or getattr(self.appearance, "gpu", None) is not None)
+        self.local_detector = local_detector
+        self.n_searches = self.n_recovered = self.n_weak_recovered = 0
+        self._search_stride = max(1, int(np.ceil(fps / 10)))
         self.reseed = max(1, int(round(reseed_s * fps)))   # lost this long: the slot may follow a newcomer
         self.adopt = 40                    # clear looks at a newcomer (~10-20 s) before it is the slot's player
         # slots 0..per_side-1 = near side, per_side.. = far side
         self.n = n_players
         self.init_done = False
         self.reacquire_after = reacquire_after
+        self._bystander_ttl = max(reacquire_after, int(round(2.0 * float(fps))))
         self.risk_stride = max(1, int(round(float(fps) / 15.0))) if n_players == 4 else 1   # singles: rare anyway
         self.fps, self.max_speed = float(fps), max_speed     # the match gate widens by max_speed per skipped frame
         self.keep_records = keep_records   # False for endless streams (the caller keeps its own window)
@@ -196,7 +300,7 @@ class SlotTracker:
         self.alt = [None] * self.n         # a newcomer followed in the slot's place while its player is away
         self.alts = [0] * self.n           # (kept, not overwriting look: the player gets the name back on return)
         self.events = deque(maxlen=500)    # (detection number, "swap" / "newcomer" / "returned" / "adopted", slot)
-        if getattr(self.appearance, "net", 0) is None:
+        if not self._has_reid:
             # colours only (no re-identification network): same player ~0.9, partner ~0.85,
             # stranger ~0.7 - partners are not told apart reliably, so no swapping back
             self.SAME, self.STEP_OUT, self.STRANGER, self.SWAP_VOTES, self.DISTINCT = 0.85, 0.85, 0.7, 10 ** 9, 0.85
@@ -218,12 +322,62 @@ class SlotTracker:
         its player (left to right the first time)."""
         self.pos = [None] * self.n         # last court position
         self.vel = [np.zeros(2)] * self.n
+        self._P = [None] * self.n          # 4x4 Kalman covariance per slot
+        self.ref_bh = [None] * self.n      # clean bounding-box height in image px
         self.miss = [0] * self.n           # frames since the slot was last matched
         self.box = [None] * self.n         # last image box per slot
         self.votes = [0, 0]                # per side: detections in a row saying the partners' names are swapped
         self.vote_from = [0, 0]            # frames since the first of those votes
         self.gap, self._since = 1, 0
+        self._last_primary = [None] * self.n
+        self._last_search = [-self._search_stride] * self.n
+        self._bystanders = []              # (court_xy, box, last_seen_since) outside court, unclaimed
         self.init_done = False
+
+    def _kalman_init(self, s, cxy, reset_bh=True):
+        self.pos[s] = np.asarray(cxy, np.float64).copy()
+        self.vel[s] = np.zeros(2, np.float64)
+        self._P[s] = np.diag([0.25, 0.25, 0.25, 0.25])
+        if reset_bh:
+            self.ref_bh[s] = None
+
+    def change_court(self, court):
+        """Reproject live positions and discard motion and scale from the old view."""
+        old, self.court = self.court, court
+        self._last_primary = [None] * self.n
+        self._bystanders = []
+        for s, pos in enumerate(self.pos):
+            if pos is not None:
+                self._kalman_init(s, court.to_court(old.to_image([pos]))[0])
+
+    def _kalman_predict(self, s, dt):
+        pos = np.asarray(self.pos[s], np.float64)
+        vel = np.asarray(self.vel[s], np.float64)
+        P = self._P[s] if self._P[s] is not None else np.diag([0.25, 0.25, 0.25, 0.25])
+        dt = max(1, int(dt))
+        damp = 0.96 ** max(0, dt - 1)
+        F = np.array([[1.0, 0.0, float(dt), 0.0],
+                      [0.0, 1.0, 0.0, float(dt)],
+                      [0.0, 0.0, damp, 0.0],
+                      [0.0, 0.0, 0.0, damp]], dtype=np.float64)
+        x_pred = F @ np.r_[pos, vel]
+        Q = np.diag([0.02 * dt, 0.02 * dt, 0.03 * dt, 0.03 * dt])
+        return x_pred[:2], x_pred[2:], F @ P @ F.T + Q
+
+    def _kalman_update(self, s, z, dt, noisy=False):
+        z = np.asarray(z, np.float64)
+        if self.pos[s] is None or self.miss[s] > 2 * dt or self._P[s] is None:
+            self._kalman_init(s, z, reset_bh=False)
+            return
+        x_pred, v_pred, P_pred = self._kalman_predict(s, dt)
+        R = np.eye(2, dtype=np.float64) * (0.35 if noisy else 0.06)
+        S = P_pred[:2, :2] + R
+        K = P_pred[:, :2] @ np.linalg.inv(S)
+        state = np.r_[x_pred, v_pred] + K @ (z - x_pred)
+        P_new = P_pred - K @ P_pred[:2, :]
+        self.pos[s] = state[:2]
+        self.vel[s] = state[2:]
+        self._P[s] = 0.5 * (P_new + P_new.T)
 
     def wants_detection(self):
         """Run the detector on the next frame even between two scheduled detections: every frame
@@ -244,6 +398,48 @@ class SlotTracker:
                 if a1 - pad < b2 and b1 - pad < a2:
                     return True
         return False
+
+    def _pred_occluded(self, pred, boxes, idx):
+        """True if `pred` projected into the image sits behind a closer detected person."""
+        if not idx:
+            return False
+        px, py = self.court.to_image([pred])[0]
+        for j in idx:
+            bx1, by1, bx2, by2 = boxes[j]
+            bw, bh = bx2 - bx1, by2 - by1
+            if bx1 - 0.15 * bw <= px <= bx2 + 0.15 * bw and by1 <= py and by2 > py + 0.25 * bh:
+                return True
+        return False
+
+    def _is_bystander(self, ci, box, slot_pos):
+        """True if (ci, box) matches a previously unmatched outside-court person and the slot was not already there."""
+        if slot_pos is not None and np.linalg.norm(ci - slot_pos) <= 0.7:
+            return False
+        for bxy, bbox, since in self._bystanders:
+            if self._since - since <= self._bystander_ttl and (np.linalg.norm(ci - bxy) <= 0.7 or _same_detection(box, bbox)):
+                return True
+        return False
+
+    def _update_bystanders(self, cand, used, out, boxes, cxy, slots):
+        self._bystanders = [b for b in self._bystanders if self._since - b[2] <= self._bystander_ttl]
+        matched_xy = [out[s][1] for s in slots if out[s] is not None]
+        if matched_xy:
+            self._bystanders = [b for b in self._bystanders if all(np.linalg.norm(b[0] - m) > 0.7 for m in matched_xy)]
+        for i in cand:
+            if i in used.values() or (0.0 <= cxy[i, 0] <= W and 0.0 <= cxy[i, 1] <= L):
+                continue
+            if any(self.pos[s] is not None and np.linalg.norm(cxy[i] - self.pos[s]) <= 0.8 for s in slots):
+                continue
+            if any(out[s] is not None and _same_detection(boxes[i], out[s][0]) for s in slots):
+                continue
+            replaced = False
+            for k, (bxy, _, _) in enumerate(self._bystanders):
+                if np.linalg.norm(cxy[i] - bxy) <= 0.7:
+                    self._bystanders[k] = (cxy[i].copy(), boxes[i].copy(), self._since)
+                    replaced = True
+                    break
+            if not replaced:
+                self._bystanders.append((cxy[i].copy(), boxes[i].copy(), self._since))
 
     def _on_court(self, cxy, entering=False):
         x, y = cxy
@@ -296,8 +492,14 @@ class SlotTracker:
         """Whether the players of slots s and p can be told apart by their looks at all (a doubles
         pair in the same kit, seen small on a broadcast, cannot: there position and motion decide)."""
         a, b = self.look[s], self.look[p]
-        return a is not None and b is not None and len(a) == len(b) and float(a @ b) < self.DISTINCT \
-            and min(self.looks[s], self.looks[p]) >= self.SETTLED
+        if a is None or b is None or len(a) != len(b):
+            return False
+        similarity = float(a @ b)
+        views = min(self.looks[s], self.looks[p])
+        # Far players can spend most of a rally behind the near pair. Trust
+        # very different ReID templates sooner, never colour histograms alone.
+        return ((views >= self.SETTLED and similarity < self.DISTINCT)
+                or (self._has_reid and views >= 8 and similarity < 0.72))
 
     def _known(self, s):
         return (self.alts[s] if self.alt[s] is not None else self.looks[s]) >= 5
@@ -330,7 +532,191 @@ class SlotTracker:
                 self.look[s], self.looks[s], self.alt[s] = v, self.alts[s], None
                 self.events.append((self.n_updates, "adopted", s))
 
-    def update(self, frame, boxes, confs):
+    def _recover_feet(self, boxes, feet, cxy):
+        """A truncated box can land across the net or beyond the far baseline.
+        Correct those cases before splitting sides, only for a recent track
+        with a matching head and a foreground person covering the feet."""
+        recovered = {}
+        for s, height in enumerate(self.ref_bh):
+            if height is None or self.box[s] is None or self.miss[s] >= self.reacquire_after:
+                continue
+            prev = self.box[s]
+            near = s < self.per_side
+            # Never move a real opponent or bystander into a slot that already
+            # has a plausible full-body detection.
+            if any(self._on_court(q) and np.linalg.norm(q - self.pos[s]) < 1.2 for q in cxy):
+                continue
+            for i, box in enumerate(boxes):
+                if i in recovered or (self._on_court(cxy[i]) and (cxy[i, 1] > NET_Y) == near):
+                    continue
+                if not 0.35 * height < box[3] - box[1] < 0.78 * height:
+                    continue
+                if abs(feet[i, 0] - (prev[0] + prev[2]) / 2) > 0.35 * height or abs(box[1] - prev[1]) > 0.15 * height:
+                    continue
+                bottom = box[1] + height
+                if not any(b[3] > bottom + 0.1 * height and b[0] < feet[i, 0] < b[2]
+                           and b[1] < box[3] for b in boxes):
+                    continue
+                if any(p is not None and np.linalg.norm(cxy[i] - p) < 1.2 for p in self.pos):
+                    continue
+                xy = self.court.to_court([[feet[i, 0], bottom]])[0]
+                if self._on_court(xy) and (xy[1] > NET_Y) == near and np.linalg.norm(xy - self.pos[s]) < 1.2:
+                    cxy[i] = xy
+                    recovered[i] = s
+        return recovered
+
+    def detect(self, frame, detector):
+        """Keep the normal threshold for assignment and identity learning.
+        A detector without a separate proposal API is called exactly as before."""
+        propose = getattr(detector, "detect_candidates", None)
+        threshold = getattr(detector, "conf", None)
+        if self.local_detector is None or not callable(propose) or threshold is None:
+            return self.update(frame, *detect_in_court(detector, frame, self.court))
+        boxes, confs = detect_in_court(propose, frame, self.court)
+        boxes, confs = np.asarray(boxes).reshape(-1, 4), np.asarray(confs)
+        strong = confs >= threshold
+        return self.update(frame, boxes[strong], confs[strong], reserve=(boxes[~strong], confs[~strong]))
+
+    def search_stats(self):
+        return dict(attempts=self.n_searches, recovered=self.n_recovered,
+                    weak_recovered=self.n_weak_recovered)
+
+    def _search_roi(self, frame, pred, h, pad_x=0.85, pad_top=1.35, pad_bot=0.35):
+        x, y = self.court.to_image([pred])[0]
+        fh, fw = frame.shape[:2]
+        if not (0 <= x < fw and 0 <= y < fh):
+            return None
+        x0, y0 = max(0, int(x - pad_x * h)), max(0, int(y - pad_top * h))
+        x1, y1 = min(fw, int(x + pad_x * h)), min(fh, int(y + pad_bot * h))
+        return (x0, y0, x1, y1) if min(x1 - x0, y1 - y0) >= 48 else None
+
+    def _search_missing(self, frame, out, gap, reserve):
+        """One small crop at most per 100 ms, only after the main assignment.
+        Local matches never extend the search window or teach the appearance model."""
+        for s, match in enumerate(out):
+            if match is not None:
+                self._last_primary[s] = self._since
+        if self.court.hidden:
+            return
+        can_crop = self._since - max(self._last_search) >= self._search_stride
+        have_weak = reserve is not None and len(reserve[0]) > 0
+        if not can_crop and not have_weak:
+            return
+        eligible = []
+        for s, last in enumerate(self._last_primary):
+            if out[s] is not None or last is None:
+                continue
+            since_last = self._since - last
+            if since_last > self.reseed:
+                continue
+            if self._known(s) and self.ref_bh[s] is not None:
+                dt = self.miss[s] + gap
+                expired = since_last > self.reacquire_after
+                pred, _, _ = self._kalman_predict(s, min(dt, max(1, round(0.2 * self.fps))))
+                pad = (1.6, 1.6, 0.8) if expired else (0.85, 1.35, 0.35)
+                roi = self._search_roi(frame, pred, self.ref_bh[s], *pad)
+                # Try a weak box from the main pass before spending a second YOLO inference.
+                if have_weak and roi is not None:
+                    best = self._match_recovery(frame, out, s, pred, dt, roi, *reserve,
+                                                max_dist=2.8 if expired else 1.5)
+                    if best is not None:
+                        self._kalman_update(s, best[1], dt, noisy=True)
+                        out[s] = best
+                        self.n_weak_recovered += 1
+                        continue
+                if not expired:
+                    eligible.append((s, pred, roi, dt))
+            elif have_weak and since_last <= round(0.2 * self.fps):
+                # A player behind an opponent may have no clean ReID template
+                # yet. Only bridge a very short gap with a near-identical box.
+                prev = self.box[s]
+                h = prev[3] - prev[1]
+                x0, y0, x1, y1 = prev
+                pad = h / 3
+                roi = (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+                dt = gap + self.miss[s]
+                pred, _, _ = self._kalman_predict(s, dt)
+                match = self._match_recovery(frame, out, s, pred, dt, roi, *reserve, bootstrap=True)
+                if match is not None:
+                    self._kalman_update(s, match[1], dt, noisy=True)
+                    out[s] = match
+                    self.n_weak_recovered += 1
+        if not eligible or not can_crop:
+            return
+        # Rotate between simultaneous misses, prioritising smaller players on ties.
+        s, pred, roi, dt = min(eligible, key=lambda item: (self._last_search[item[0]], self.ref_bh[item[0]]))
+        if roi is None:
+            return
+        self._last_search[s] = self._since
+        self.n_searches += 1
+        local = _detect_region(self.local_detector, frame, roi)
+        best = self._match_recovery(frame, out, s, pred, dt, roi, *local)
+        if best is None:
+            return
+        self.n_recovered += 1
+        self._kalman_update(s, best[1], dt, noisy=True)
+        out[s] = best
+
+    def _estimate_occluded_feet(self, box, ci, exp_h, ref_pos, side, *, entering=False):
+        """When net/foreground cuts off legs, project feet from head + expected box height."""
+        cx = 0.5 * (box[0] + box[2])
+        estimate = self.court.to_court([[cx, box[1] + exp_h]])[0]
+        if not self._on_court(estimate, entering=entering) or (estimate[1] > NET_Y) != (side == 0):
+            return ci, False
+        d_raw = float(np.linalg.norm(ci - ref_pos))
+        if d_raw > 0.75 and float(np.linalg.norm(estimate - ref_pos)) < 0.80 * d_raw:
+            return estimate, True
+        return ci, False
+
+    def _match_recovery(self, frame, out, s, pred, dt, roi, boxes, confs, bootstrap=False, max_dist=1.5):
+        x0, y0, x1, y1 = roi
+        prev = self.box[s]
+        h = prev[3] - prev[1] if bootstrap else self.ref_bh[s]
+        pred_top = self.court.to_image([pred])[0][1] - h if (not bootstrap and h is not None) else None
+        ref_pos = self.pos[s] if self.pos[s] is not None else pred
+        side = 0 if s < self.per_side else 1
+        min_ratio = 0.65 if bootstrap else 0.45
+        dist_limit = min(max_dist, 0.45 + self.max_speed * min(dt, self.reseed if max_dist > 1.5 else self.reacquire_after) / self.fps)
+        candidates = []
+        for box, conf in zip(boxes, confs):
+            l, top, r, bot = box
+            bh = bot - top
+            # A person truncated by the crop often looks like a smaller player.
+            if min(l - x0, top - y0, x1 - r, y1 - bot) < 2 or not min_ratio * h <= bh <= 1.35 * h:
+                continue
+            cx = (l + r) / 2
+            xy = self.court.to_court([[cx, bot]])[0]
+            if not bootstrap and bh < 0.85 * h and pred_top is not None and abs(top - pred_top) <= 0.25 * h:
+                xy, _ = self._estimate_occluded_feet(box, xy, h, ref_pos, side, entering=True)
+            if not self._on_court(xy, entering=True) or (xy[1] > NET_Y) != (s < self.per_side):
+                continue
+            dist = np.linalg.norm(xy - pred)
+            if dist > dist_limit:
+                continue
+            if bootstrap and (dist > 0.8 or not _same_detection(box, prev)
+                              or abs(bot - prev[3]) > 0.1 * h or abs(top - prev[1]) > 0.12 * h
+                              or abs(l + r - prev[0] - prev[2]) > 0.4 * h):
+                continue
+            # A second box for a matched player must not fill the missing slot.
+            if any(m is not None and (_same_detection(box, m[0]) or np.linalg.norm(xy - m[1]) < 0.25)
+                   for m in out):
+                continue
+            candidates.append((box, xy, dist, conf))
+        if not candidates:
+            return
+        feats = self.appearance(frame, np.array([c[0] for c in candidates]))
+        best, best_cost = None, np.inf
+        for (box, xy, dist, conf), feat in zip(candidates, feats):
+            sim = self._sim(s, feat)
+            if (sim is None and not bootstrap) or (sim is not None and sim < self.SAME) \
+                    or self._partners_own(s, feat, sim, 0.03):
+                continue
+            cost = dist + self.W_APP * (1 - (sim if sim is not None else self.SAME)) + 0.5 * (1 - conf)
+            if cost < best_cost:
+                best, best_cost = (box, xy), cost
+        return best
+
+    def update(self, frame, boxes, confs, *, reserve=None):
         gap, self.gap = self.gap, 1
         self._since += 1
         self.swaps = []
@@ -338,9 +724,10 @@ class SlotTracker:
         gate = 3.5 + self.max_speed * (gap - 1) / self.fps
         feet = np.stack([(boxes[:, 0] + boxes[:, 2]) / 2, boxes[:, 3]], 1) if len(boxes) else np.zeros((0, 2))
         cxy = self.court.to_court(feet) if len(feet) else np.zeros((0, 2))
+        recovered = self._recover_feet(boxes, feet, cxy)
         keep = [i for i in range(len(boxes)) if self._on_court(cxy[i])]
         side_of = lambda i: 0 if cxy[i][1] > NET_Y else 1
-        cands = {side: sorted([i for i in keep if side_of(i) == side], key=lambda i: -confs[i])[: self.per_side + 4]
+        cands = {side: _dedup_boxes(boxes, confs, [i for i in keep if side_of(i) == side])[: self.per_side + 4]
                  for side in (0, 1)}
         idx = cands[0] + cands[1]
         feats = dict(zip(idx, self.appearance(frame, boxes[idx]))) if idx and self._needs_looks(cands, cxy, gap) else {}
@@ -353,21 +740,32 @@ class SlotTracker:
         for side in (0, 1):  # 0 = near (y > net), 1 = far
             cand = cands[side]
             inside = {i for i in cand if self._on_court(cxy[i], entering=True) and i not in cut}
+            overlaps = {i for i in cand if i in recovered or any(j != i and _overlap(boxes[i], boxes[j]) for j in idx)}
+            partner_overlap = {i for i in overlaps if i in recovered
+                               or any(j != i and _overlap(boxes[i], boxes[j]) for j in cand)}
             slots = list(range(side * self.per_side, (side + 1) * self.per_side))
             if all(self.pos[s] is None for s in slots):
                 ins = [i for i in cand if i in inside]
-                if len(ins) >= self.per_side:
-                    if all(self.look[s] is not None for s in slots) and all(feats.get(i) is not None for i in ins):
+                plausible = [i for i in ins if boxes[i][3] - boxes[i][1] >= 0.04 * fh]
+                pool = plausible if plausible or len(ins) < self.per_side else ins
+                if pool:
+                    if all(self.look[s] is not None for s in slots) and all(feats.get(i) is not None for i in pool):
                         # after a cut: by looks
-                        sims = np.array([[self._sim(s, feats[i], own=True) or 0.0 for i in ins] for s in slots])
+                        sims = np.array([[self._sim(s, feats[i], own=True) or 0.0 for i in pool] for s in slots])
                         ra, cb = linear_sum_assignment(-sims)
-                        pairs = [(slots[a], ins[b], sims[a, b]) for a, b in zip(ra, cb)]
+                        pairs = [(slots[a], pool[b], sims[a, b]) for a, b in zip(ra, cb)]
                     else:
                         # first time: left to right by image x so names map predictably
-                        chosen = sorted(ins[: self.per_side], key=lambda i: feet[i][0])
+                        chosen = sorted(pool[: self.per_side], key=lambda i: feet[i][0])
+                        # A lone player at startup gets the slot on their side
+                        # of the centre line, regardless of detection stride.
+                        if len(chosen) == 1 and self.per_side == 2:
+                            slots = [slots[int(cxy[chosen[0], 0] > W / 2)]]
                         pairs = [(s, i, None) for s, i in zip(slots, chosen)]
                     for s, i, sim in pairs:
-                        self.pos[s] = cxy[i]
+                        self._kalman_init(s, cxy[i])
+                        if i not in overlaps:
+                            self.ref_bh[s] = float(boxes[i][3] - boxes[i][1])
                         # clearly the same player: his name, learning on; otherwise (a moved or zoomed
                         # camera, another match) followed as a newcomer, in the order of the looks
                         if sim is not None and sim >= self.SAME:
@@ -376,29 +774,91 @@ class SlotTracker:
                         else:
                             self._learn(s, feats.get(i), fresh=self.look[s] is not None)
                         out[s] = (boxes[i], cxy[i])
-                    continue
+                continue
             if not cand:
                 continue
             cost = np.full((len(slots), len(cand)), 1e3)
             motion = np.zeros_like(cost)        # picture continuity, see below (not part of the gate)
+            adj_cxy = {}                        # (s, i) -> (court_xy, occluded_feet)
             for a, s in enumerate(slots):
                 if self.pos[s] is None:
-                    cost[a, [b for b, i in enumerate(cand) if i in inside]] = 5.0
+                    for b, i in enumerate(cand):
+                        if i in inside and i not in recovered and boxes[i][3] - boxes[i][1] >= 0.04 * fh:
+                            cost[a, b] = 5.0
                     continue
-                pred = self.pos[s] + self.vel[s] * gap
+                dt = gap + self.miss[s] if self.miss[s] <= 2 * gap else gap
+                pred, _, _ = self._kalman_predict(s, dt)
+                slot_gate = gate + self.max_speed * min(self.miss[s], self.reacquire_after) / self.fps
+                step_out_gate = 0.65 + self.max_speed * dt / self.fps
+                occluded_pred = self._pred_occluded(pred, boxes, idx)
                 known = self._known(s)
                 for b, i in enumerate(cand):
+                    if i in recovered and recovered[i] != s:
+                        continue
                     sim = self._sim(s, feats.get(i))
                     if sim is not None and known and sim < self.STRANGER:
                         continue                  # looks like someone else altogether
-                    if self._partners_own(s, feats.get(i), sim, 0.08):
-                        continue                  # clearly the partner: never under this name
-                    if i not in inside and ((sim is not None and sim < self.STEP_OUT) or self.miss[s] > 2 * gap):
-                        # outside the lines: only the slot's own player stepping out (seen a moment
-                        # ago, same looks), not someone standing there while ours is hidden
+                    # A partner's shirt inside the crop can explain a better
+                    # partner match. An opponent across the net cannot, but
+                    # require a larger similarity margin while partly hidden.
+                    margin = 0.12 if i in overlaps else 0.08
+                    check_owner = i not in overlaps or (self._has_reid and i not in partner_overlap)
+                    if check_owner and self._partners_own(s, feats.get(i), sim, margin):
                         continue
+                    if not (0.0 <= cxy[i, 0] <= W and 0.0 <= cxy[i, 1] <= L) and self._is_bystander(cxy[i], boxes[i], self.pos[s]):
+                        continue
+                    if i not in inside:
+                        if (sim is not None and sim < self.STEP_OUT) or (sim is None and known) or self.miss[s] > 2 * gap:
+                            # outside the lines: only the slot's own player stepping out (seen a moment
+                            # ago, same looks), not someone standing there while ours is hidden
+                            continue
+                        if occluded_pred and self._on_court(self.pos[s], entering=True):
+                            continue              # hidden behind a foreground player: hold rather than jump outside
+                    ci = cxy[i]
+                    occl = i in recovered
+                    bh_i = boxes[i][3] - boxes[i][1]
+                    prev_b = self.box[s]
+                    exp_h = self.ref_bh[s] if self.ref_bh[s] is not None else (
+                        (prev_b[3] - prev_b[1]) if prev_b is not None else 0.0
+                    )
+                    if not occl and exp_h > 0:
+                        if i in overlaps and self.ref_bh[s] is not None and bh_i < 0.78 * self.ref_bh[s]:
+                            # legs hidden behind partner: estimate floor contact from head + expected height
+                            estimate = self.court.to_court([[feet[i, 0], boxes[i][1] + self.ref_bh[s]]])[0]
+                            if self._on_court(estimate) and (estimate[1] > NET_Y) == (side == 0) \
+                                    and np.linalg.norm(estimate - pred) < np.linalg.norm(ci - pred):
+                                ci, occl = estimate, True
+                        elif prev_b is not None and (
+                                self.miss[s] <= 2 * gap
+                                or (self.ref_bh[s] is not None and self.miss[s] <= self.reacquire_after)):
+                            if bh_i < 0.88 * exp_h and abs(boxes[i][1] - prev_b[1]) <= 0.20 * exp_h \
+                                    and (sim is None or sim >= self.STRANGER):
+                                # legs cut off by the net or lifted in a jump: keep floor estimate from head + expected height
+                                ci, occl = self._estimate_occluded_feet(boxes[i], ci, exp_h, self.pos[s], side)
+                    phys_dist = float(np.linalg.norm(ci - pred))
+                    if i not in inside and phys_dist > step_out_gate:
+                        continue
+                    if occluded_pred:
+                        on_court_confirmed = i in inside and (not known or (sim is not None and sim >= self.SAME))
+                        occ_gate = max(
+                            step_out_gate,
+                            1.0 + self.max_speed * (gap + min(self.miss[s], self.reacquire_after)) / self.fps,
+                        ) if on_court_confirmed else step_out_gate
+                        if phys_dist > occ_gate:
+                            continue
+                    if phys_dist > slot_gate:
+                        continue
+                    # Jumps over ~2.2 m in a short step require strong appearance confirmation
+                    if phys_dist > 2.2 + self.max_speed * dt / self.fps and (sim is None or sim < self.SAME):
+                        continue
+                    adj_cxy[(s, i)] = (ci, occl)
                     app = 0.0 if sim is None else 1.0 - sim
-                    cost[a, b] = np.linalg.norm(cxy[i] - pred) + self.W_APP * app
+                    # Reject impossible matches before assignment so they cannot
+                    # take a valid detection away from the other player.
+                    score = phys_dist + self.W_APP * app
+                    if score > slot_gate + self.W_APP * 0.35:
+                        continue
+                    cost[a, b] = score
                     motion[a, b] = _box_motion(self.box[s], boxes[i], gap)
             # Doubles partners wear the same kit and, when one stands behind the other, the hidden
             # one's feet (box bottom) are cut off: its court position jumps a metre or two towards
@@ -406,21 +866,22 @@ class SlotTracker:
             # box moved in the picture does not suffer from that, so it decides between them.
             ra, cb = linear_sum_assignment(cost + motion)
             used = {}
+            occluded_slots = set()
             for a, b in zip(ra, cb):
-                if cost[a, b] > gate + self.W_APP * 0.35:    # > ~3 m jump in one frame (more if frames were skipped)
-                    continue
                 s, i = slots[a], cand[b]
+                if cost[a, b] >= 1e3:
+                    continue
                 used[s] = i
-                if self.pos[s] is not None and self.miss[s] <= 2 * gap:
-                    self.vel[s] = 0.7 * self.vel[s] + 0.3 * (cxy[i] - self.pos[s]) / gap     # per frame
-                else:
-                    self.vel[s] = np.zeros(2)
-                self.pos[s] = cxy[i]
-                out[s] = (boxes[i], cxy[i])
+                ci, occl = adj_cxy.get((s, i), (cxy[i], False))
+                if occl:
+                    occluded_slots.add(s)
+                dt = gap + self.miss[s] if self.miss[s] <= 2 * gap else gap
+                self._kalman_update(s, ci, dt, noisy=occl or (i in overlaps))
+                out[s] = (boxes[i], self.pos[s].copy() if occl else ci)
             # A slot that found nobody for a while takes back its own player - the one inside the
             # lines who looks like it, wherever it reappears - and only after a long time without
             # him (pairs change between games) whoever is inside the lines, learning the new looks.
-            free = [i for i in cand if i not in used.values() and i in inside]
+            free = [i for i in cand if i not in used.values() and i in inside and i not in recovered]
             lost = [s for s in slots if out[s] is None and self.pos[s] is not None and self.miss[s] >= self.reacquire_after]
             if lost and free:
                 c = np.full((len(lost), len(free)), 1e3)
@@ -437,7 +898,7 @@ class SlotTracker:
                     sim = self._sim(s, feats.get(i))
                     if sim is not None and sim < self.SAME:
                         self._learn(s, feats.get(i), fresh=True)       # someone else, followed meanwhile
-                    self.pos[s], self.vel[s] = cxy[i], np.zeros(2)
+                    self._kalman_init(s, cxy[i], reset_bh=sim is not None and sim < self.SAME)
                     used[s] = i
                     out[s] = (boxes[i], cxy[i])
             # a slot following a newcomer: its own player is back (inside, unclaimed, looking like
@@ -446,25 +907,37 @@ class SlotTracker:
                 if self.alt[s] is None:
                     continue
                 back = [(self._sim(s, feats.get(i), own=True), i) for i in cand
-                        if i in inside and i not in used.values()]
+                        if i in inside and i not in used.values() and i not in recovered]
                 back = [(x, i) for x, i in back if x is not None and x >= self.SAME]
                 if back:
                     _, i = max(back)
                     self.alt[s] = None
-                    self.pos[s], self.vel[s] = cxy[i], np.zeros(2)
+                    self._kalman_init(s, cxy[i])
                     used[s] = i
                     out[s] = (boxes[i], cxy[i])
                     self.events.append((self.n_updates, "returned", s))
             if self.per_side == 2 and self._check_swap(side, slots, used, feats, boxes):
                 out[slots[0]], out[slots[1]] = out[slots[1]], out[slots[0]]
+            self._update_bystanders(cand, used, out, boxes, cxy, slots)
             # learn from clear views only: inside the lines, nobody overlapping, and alike already
             for s, i in used.items():
                 f = feats.get(i)
                 sim = self._sim(s, f)
-                clear = i in inside and not any(j != i and _overlap(boxes[i], boxes[j]) for j in cand)
+                clear = i in inside and i not in overlaps and s not in occluded_slots
+                # A wide foreground box's padding can block every clear view
+                # of a small far-side player. Bootstrap only from actual gaps,
+                # retaining the full margin for teammates and established IDs.
+                if side == 1 and not clear and not self._known(s) and i in inside and i not in recovered and s not in occluded_slots:
+                    clear = not any(j != i and _overlap(boxes[i], boxes[j], pad=0.1 if j in cand else 0)
+                                    for j in idx)
+                if clear:
+                    bh_i = float(boxes[i][3] - boxes[i][1])
+                    self.ref_bh[s] = bh_i if self.ref_bh[s] is None else 0.85 * self.ref_bh[s] + 0.15 * bh_i
                 if clear and (sim is None or sim >= self.SAME or not self._known(s)) \
                         and not self._partners_own(s, f, sim, 0.03):
                     self._learn(s, f)
+        if self.local_detector is not None:
+            self._search_missing(frame, out, gap, reserve)
         for s in range(self.n):
             self.miss[s] = 0 if out[s] is not None else self.miss[s] + gap
             if out[s] is not None:
@@ -502,7 +975,8 @@ class SlotTracker:
         if self.votes[side] >= self.SWAP_VOTES:
             self.votes[side] = 0
             back = self._since - self.vote_from[side] + 1
-            for arr in (self.pos, self.vel, self.box, self.miss):
+            for arr in (self.pos, self.vel, self.box, self.miss, self._P, self.ref_bh,
+                        self._last_primary, self._last_search):
                 arr[a], arr[b] = arr[b], arr[a]
             used[a], used[b] = used[b], used[a]
             self.swaps.append((a, b, back))
@@ -511,16 +985,27 @@ class SlotTracker:
         return False
 
 
+def _same_detection(p, q):
+    """Substantial IoU or the same feet, even if a second pass changed box width."""
+    w = max(0, min(p[2], q[2]) - max(p[0], q[0]))
+    h = max(0, min(p[3], q[3]) - max(p[1], q[1]))
+    area = (p[2] - p[0]) * (p[3] - p[1]) + (q[2] - q[0]) * (q[3] - q[1])
+    return 3 * w * h >= area or (w > 0 and abs(p[3] - q[3]) < 0.1 * h)
+
+
 def _overlap(p, q, pad=0.1):
     """Two image boxes touching (with a margin of pad x the wider one)."""
     m = pad * max(p[2] - p[0], q[2] - q[0])
     return p[0] - m < q[2] and q[0] - m < p[2] and p[1] < q[3] and q[1] < p[3]
 
 
-def recourt(record, court):
+def recourt(record, court, previous=None):
     """One frame's tracker output with the court positions recomputed for another court."""
     if record is None:
         return None
+    if previous is not None:
+        # A corrected ground contact may differ from the visible box bottom.
+        return [None if r is None else (r[0], court.to_court(previous.to_image([r[1]]))[0]) for r in record]
     return [None if r is None else (r[0], court.to_court([[(r[0][0] + r[0][2]) / 2, r[0][3]]])[0]) for r in record]
 
 
@@ -567,30 +1052,40 @@ def finalize_tracks(records, fps, max_gap_s=1.0, breaks=(), hold=0):
                 bx[f], xy[f] = rec[s][0], rec[s][1]
         valid = ~np.isnan(xy[:, 0])
         idx = np.where(valid)[0]
-        filled = valid.copy()
-        if len(idx) >= 2:
-            for arr in (xy, bx):
-                for c in range(arr.shape[1]):
-                    arr[:, c] = _interp(np.arange(n_frames), idx, arr[idx, c], smooth=hold > 0)
-            # only trust interpolation over short gaps
-            gaps = np.diff(idx)
-            for a, g in zip(idx[:-1], gaps):
-                if 1 < g <= max_gap_s * fps:
-                    filled[a + 1:a + g] = True
-            filled[: idx[0]] = False
-            filled[idx[-1] + 1:] = False
-            filled[max(0, idx[0] - hold): idx[0]] = True            # ends between two detections
-            filled[idx[-1] + 1: idx[-1] + 1 + hold] = True
+        filled = np.zeros(n_frames, bool)
         win = smooth_window(fps)
-        if filled.sum() > win:
-            xy_s = xy.copy()
-            bx_s = bx.copy()
-            for c in range(2):
-                xy_s[:, c] = savgol_filter(xy[:, c], win, 2)
-            for c in range(4):
-                bx_s[:, c] = savgol_filter(bx[:, c], max(5, win // 2 * 2 - 1), 2)
-        else:
-            xy_s, bx_s = xy, bx
+        bx_win = max(5, win // 2 * 2 - 1)
+        xy_s = xy.copy()
+        bx_s = bx.copy()
+        if len(idx) == 1:
+            filled[idx[0]] = True
+        elif len(idx) >= 2:
+            # Split at gaps > max_gap_s so interpolation and Savitzky-Golay never bridge long absences
+            max_gap = max_gap_s * fps
+            splits = np.flatnonzero(np.diff(idx) > max_gap) + 1
+            runs = np.split(idx, splits)
+            for k_run, r_idx in enumerate(runs):
+                if len(r_idx) < 2:
+                    filled[r_idx[0]] = True
+                    continue
+                # Only hold at scene boundaries. A large hold must never join
+                # two unrelated runs or count the gap as distance travelled.
+                s0 = max(0, int(r_idx[0]) - (hold if k_run == 0 else 0))
+                e0 = min(n_frames - 1, int(r_idx[-1]) + (hold if k_run == len(runs) - 1 else 0))
+                xs = np.arange(s0, e0 + 1)
+                for arr in (xy, bx):
+                    for c in range(arr.shape[1]):
+                        arr[s0:e0 + 1, c] = _interp(xs, r_idx, arr[r_idx, c], smooth=hold > 0)
+                filled[s0:e0 + 1] = True
+                seg_len = e0 - s0 + 1
+                xy_s[s0:e0 + 1] = xy[s0:e0 + 1]
+                bx_s[s0:e0 + 1] = bx[s0:e0 + 1]
+                if seg_len > win:
+                    for c in range(2):
+                        xy_s[s0:e0 + 1, c] = savgol_filter(xy[s0:e0 + 1, c], win, 2)
+                if seg_len > bx_win:
+                    for c in range(4):
+                        bx_s[s0:e0 + 1, c] = savgol_filter(bx[s0:e0 + 1, c], bx_win, 2)
         step = np.linalg.norm(np.diff(xy_s, axis=0), axis=1)
         step[~(filled[1:] & filled[:-1])] = 0
         step[step < 0.005] = 0             # ignore sub-5mm jitter

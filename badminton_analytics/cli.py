@@ -20,6 +20,9 @@ import sys
 
 
 def _common(p):
+    p.add_argument("--yolo", help="custom YOLO detection weights (.pt), class 0 = person")
+    p.add_argument("--no-local-search", action="store_true",
+                   help="disable recovery using weak detections and extra crops for recently lost players")
     p.add_argument("--players", type=int, default=2, choices=[2, 4])
     p.add_argument("--names", default="")
     p.add_argument("--court", default=None)
@@ -66,6 +69,7 @@ def main(argv=None):
     p.add_argument("--data", default="badminton_data", help="where challenge evidence is kept (the library on the page)")
     p.add_argument("--allow-local-paths", action="store_true", help="let API callers open any file path here")
     p.add_argument("--max-sessions", type=int, default=2)
+    p.add_argument("--yolo", help="custom YOLO detection weights (.pt), class 0 = person")
     p.add_argument("--weights", default=None)
     p.add_argument("--device", default=None)
 
@@ -81,14 +85,14 @@ def main(argv=None):
         from .pipeline import analyze_video
         analyze_video(a.video, a.out, players=a.players, names=a.names, court=a.court, start=a.start,
                       duration=a.duration, stride=a.stride, detect_fps=a.detect_fps, render=not a.no_render, challenges=not a.no_challenges, highlights=not a.no_highlights,
-                      reuse=a.reuse,
-                      weights=a.weights, device=a.device)
+                      reuse=a.reuse, local_search=not a.no_local_search,
+                      weights=a.weights, device=a.device, yolo=a.yolo)
     elif a.cmd == "live":
         from .pipeline import analyze_stream
         source = int(a.source) if a.source.isdigit() else a.source
         summary = analyze_stream(source, a.out, jsonl=a.jsonl, challenges=a.challenges, highlights=a.highlights, players=a.players, names=a.names, court=a.court,
                                  latency_s=a.latency, player_stride=a.player_stride, detect_fps=a.detect_fps, max_frames=a.max_frames,
-                                 weights=a.weights, device=a.device)
+                                 weights=a.weights, device=a.device, yolo=a.yolo, local_search=not a.no_local_search)
         if a.summary:
             with open(a.summary, "w", encoding="utf-8") as f:
                 json.dump(summary, f, ensure_ascii=False, indent=1)
@@ -96,7 +100,7 @@ def main(argv=None):
         from .models import ensure_weights
         from .server import serve
         ensure_weights(a.weights)
-        serve(a.host, a.port, samples=a.samples, uploads=a.uploads, data=a.data, weights=a.weights, device=a.device,
+        serve(a.host, a.port, samples=a.samples, uploads=a.uploads, data=a.data, weights=a.weights, device=a.device, yolo=a.yolo,
               allow_local_paths=a.allow_local_paths, max_sessions=a.max_sessions)
     elif a.cmd == "court":
         import cv2

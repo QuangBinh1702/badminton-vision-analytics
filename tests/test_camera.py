@@ -7,6 +7,27 @@ from badminton_analytics.court import LINES, CameraFollower, Court
 CORNERS_IMG = [[700, 400], [1220, 400], [1500, 950], [420, 950]]
 
 
+def test_oblique_yellow_court_with_adjacent_lines_and_faint_far_end():
+    # Low club camera: the left doubles sideline is only 15.5 degrees from
+    # horizontal and the near-left corner lies outside the picture.
+    court = Court.coerce([[500, 224], [787, 246], [838, 499], [-7, 365]])
+    img = np.full((540, 960, 3), (105, 150, 70), np.uint8)
+    yellow = (65, 215, 205)
+    for i, line in enumerate(LINES):
+        a, b = np.rint(court.to_image(line)).astype(int)
+        cv2.line(img, a, b, (131, 180, 105) if i in (0, 2, 4) else yellow, 2, cv2.LINE_AA)
+    cv2.line(img, (0, 135), (950, 180), (240, 240, 240), 2)
+    cv2.line(img, (0, 270), (435, 218), yellow, 2)
+    cv2.line(img, (0, 310), (440, 221), yellow, 2)
+    cv2.rectangle(img, (472, 153), (522, 351), (30, 30, 30), -1)
+
+    found, fit = Court.detect([img])
+    assert fit > 0.82
+    assert np.allclose(found.corners, court.corners, atol=15)
+    points = [[3.05, 6.7], [0, 8.68], [6.1, 4.72]]
+    assert np.allclose(found.to_image(points), court.to_image(points), atol=6)
+
+
 def _hall():
     rng = np.random.default_rng(1)
     img = np.full((1080, 1920, 3), (90, 120, 40), np.uint8)

@@ -131,10 +131,14 @@ def line_mask(img_bgr: np.ndarray, colored=False) -> np.ndarray:
     k = max(9, int(round(img_bgr.shape[1] / 120)) | 1)
     tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
     hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    paint = (hsv[..., 1] < 90) & (hsv[..., 2] > 140)
-    if colored:
-        paint |= (hsv[..., 0] >= 18) & (hsv[..., 0] <= 38) & (hsv[..., 1] >= 90) & (hsv[..., 2] > 120)
+    hue, sat, val = cv2.split(hsv)
+    paint = (sat < 90) & (val > 140)
     m = (tophat > 35) & paint
+    if colored:
+        # Thin yellow paint blends into the green floor at a distance. Accept a
+        # wider hue range and faint, washed-out ridges in the fallback search.
+        m |= (tophat > 35) & (hue >= 18) & (hue <= 45) & (sat >= 90) & (val > 120)
+        m |= (tophat > 18) & (sat < 110) & (val > 155)
     return (m * 255).astype(np.uint8)
 
 
@@ -149,8 +153,10 @@ def _merge(segs, horizontal: bool, h, w):
     items = []
     for x1, y1, x2, y2 in segs:
         ang = np.degrees(np.arctan2(y2 - y1, x2 - x1)) % 180
-        is_h = ang < 20 or ang > 160
-        if is_h != horizontal:
+        # From a low, off-centre camera a sideline can be almost horizontal.
+        # Let the full court model disambiguate segments tilted by 12-20 degrees.
+        tilt = min(ang, 180 - ang)
+        if (horizontal and tilt >= 20) or (not horizontal and tilt < 12):
             continue
         ln = np.hypot(x2 - x1, y2 - y1)
         if horizontal:  # param: y at x=w/2 and slope
