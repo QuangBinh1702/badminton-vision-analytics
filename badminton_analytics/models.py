@@ -35,6 +35,11 @@ OPTIONAL_WEIGHTS = {
         "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-reid.onnx",
         "8529c383197ae4c468eda535d1b165f8b4162cf17bf5fbcff49c7cb6455bc0bb",
     ),
+    # Ultralytics YOLO11n-pose (AGPL-3.0): 17 COCO body keypoints for feet/occlusion awareness.
+    "yolo11n-pose.pt": (
+        "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n-pose.pt",
+        "869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0",
+    ),
 }
 
 
@@ -85,7 +90,7 @@ def ensure_weights(path=None, log=print) -> str:
 
 
 class YoloDetector:
-    """Default person detector (Ultralytics YOLO11n, COCO class 0). Any callable
+    """Default person detector (Ultralytics YOLO11n / YOLO11n-pose, COCO class 0). Any callable
     frame_bgr -> (boxes xyxy (N, 4), confidences (N,)) can be used in its place.
     Custom detectors may also expose detect_local(crop) with the same return
     format, in crop coordinates, to opt into missing-player searches."""
@@ -94,6 +99,7 @@ class YoloDetector:
         from ultralytics import YOLO
         self.model = YOLO(weights)
         self.device, self.imgsz, self.conf = device, imgsz, conf
+        self.is_pose = (getattr(self.model, "task", None) == "pose")
 
     def __call__(self, frame_bgr):
         return detect_people(self.model, frame_bgr, conf=self.conf, imgsz=self.imgsz, device=self.device)
@@ -105,6 +111,26 @@ class YoloDetector:
     def detect_local(self, crop):
         """Second look at a missing player. SlotTracker verifies each proposal by appearance."""
         return detect_people(self.model, crop, conf=min(self.conf, 0.15), imgsz=min(self.imgsz, 384), device=self.device)
+
+    def detect_pose(self, frame_bgr):
+        """Run YOLO returning (boxes, confs, keypoints (N, 17, 3) or None)."""
+        return detect_people(self.model, frame_bgr, conf=self.conf, imgsz=self.imgsz,
+                             device=self.device, return_keypoints=True)
+
+    def detect_pose_candidates(self, frame_bgr):
+        """Weak + strong proposals from the same forward pass with keypoints."""
+        return detect_people(self.model, frame_bgr, conf=min(self.conf, 0.10), imgsz=self.imgsz,
+                             device=self.device, return_keypoints=True)
+
+    def detect_pose_local(self, crop):
+        """Local missing-player crop with keypoints."""
+        return detect_people(self.model, crop, conf=min(self.conf, 0.15), imgsz=min(self.imgsz, 384),
+                             device=self.device, return_keypoints=True)
+
+    def detect_pose_far(self, crop):
+        """Dedicated far-half court crop so small pose targets keep full stride resolution."""
+        return detect_people(self.model, crop, conf=min(self.conf, 0.10), imgsz=min(self.imgsz, 480),
+                             device=self.device, return_keypoints=True)
 
 
 @dataclass
@@ -141,7 +167,9 @@ def load_models(weights=None, device=None, *, yolo=None, tracknet=None, detector
     if key not in _tracknets:
         _tracknets[key] = load_tracknet(tracknet, device)
     if detector is None:
-        detector = YoloDetector(yolo or os.path.join(d, "yolo11n.pt"), device=device, imgsz=imgsz)
+        pose_pt = os.path.join(d, "yolo11n-pose.pt")
+        default_yolo = pose_pt if os.path.exists(pose_pt) else os.path.join(d, "yolo11n.pt")
+        detector = YoloDetector(yolo or default_yolo, device=device, imgsz=imgsz)
     # one per call, like the detector: an OpenCV network is not shared between threads
     return Models(detector=detector, tracknet=_tracknets[key], device=device,
                   appearance=Appearance(os.path.join(d, "yolo26n-reid.onnx"), device))

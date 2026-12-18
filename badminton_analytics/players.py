@@ -161,13 +161,22 @@ def _box_motion(prev, box, gap, weight=4.0):
     return weight * (shift + 0.5 * widen)
 
 
-def detect_people(model, frame, conf=0.25, imgsz=960, device=None):
-    """Ultralytics model -> (boxes xyxy (N,4), confidences (N,)) for the person class."""
+def detect_people(model, frame, conf=0.25, imgsz=960, device=None, *, return_keypoints=False):
+    """Ultralytics model -> (boxes xyxy (N,4), confidences (N,)) for the person class.
+    When return_keypoints=True, also returns (N, 17, 3) pose keypoints or None for non-pose models."""
     kw = {} if device is None else {"device": device}
     r = model.predict(frame, classes=[0], conf=conf, imgsz=imgsz, verbose=False, **kw)[0]
     if r.boxes is None or len(r.boxes) == 0:
-        return np.zeros((0, 4)), np.zeros(0)
-    return r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()
+        empty_b, empty_c = np.zeros((0, 4)), np.zeros(0)
+        if not return_keypoints:
+            return empty_b, empty_c
+        empty_k = np.zeros((0, 17, 3), dtype=np.float32) if getattr(model, "task", None) == "pose" else None
+        return empty_b, empty_c, empty_k
+    boxes, confs = r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()
+    if not return_keypoints:
+        return boxes, confs
+    kpts = r.keypoints.data.cpu().numpy() if getattr(r, "keypoints", None) is not None else None
+    return boxes, confs, kpts
 
 
 def court_roi(court, frame_shape):
@@ -215,15 +224,52 @@ def detect_in_court(detector, frame_bgr, court=None):
     return _detect_region(detector, frame_bgr, roi)
 
 
+def far_roi(court, frame_shape):
+    """Image crop (x0, y0, x1, y1) framing the far half-court (with jump headroom)."""
+    if court is None or getattr(court, "hidden", False):
+        return None
+    fh, fw = frame_shape[:2]
+    pts = court.to_image([[0.0, 0.0], [W, 0.0], [W, NET_Y], [0.0, NET_Y]])
+    x0, y0 = pts.min(axis=0)
+    x1, y1 = pts.max(axis=0)
+    cw, ch = max(1.0, x1 - x0), max(1.0, y1 - y0)
+    rx0, ry0 = max(0, int(np.floor(x0 - 0.15 * cw))), max(0, int(np.floor(y0 - 0.85 * ch)))
+    rx1, ry1 = min(fw, int(np.ceil(x1 + 0.15 * cw))), min(fh, int(np.ceil(y1 + 0.20 * ch)))
+    return (rx0, ry0, rx1, ry1) if min(rx1 - rx0, ry1 - ry0) >= 48 else None
+
+
 def _detect_region(detector, frame_bgr, roi):
-    """Keep detector inputs contiguous, and always return full-image box coordinates."""
+    """Keep detector inputs contiguous, and always return full-image box (and keypoint) coordinates."""
     x0, y0, x1, y1 = roi
-    boxes, confs = detector(np.ascontiguousarray(frame_bgr[y0:y1, x0:x1]))
+    res = detector(np.ascontiguousarray(frame_bgr[y0:y1, x0:x1]))
+    boxes, confs = res[0], res[1]
     if len(boxes):
         boxes = np.asarray(boxes, np.float64).copy()
         boxes[:, [0, 2]] += x0
         boxes[:, [1, 3]] += y0
+    if len(res) == 3:
+        kpts = res[2]
+        if kpts is not None and len(kpts):
+            kpts = np.asarray(kpts, np.float32).copy()
+            vis = kpts[:, :, 2] > 0
+            kpts[:, :, 0][vis] += x0
+            kpts[:, :, 1][vis] += y0
+        return boxes, confs, kpts
     return boxes, confs
+
+
+def _pose_anchors(kp):
+    """Extract (shoulder_y | None, max_hip_conf, max_ankle_conf) from a (17, 3) COCO keypoint array."""
+    if kp is None:
+        return None, 0.0, 0.0
+    sh_c = kp[[5, 6], 2]
+    if min(sh_c) >= 0.45:
+        sh_y = float(0.5 * (kp[5, 1] + kp[6, 1]))
+    elif max(sh_c) >= 0.55:
+        sh_y = float(kp[5 if sh_c[0] >= sh_c[1] else 6, 1])
+    else:
+        sh_y = None
+    return sh_y, float(max(kp[11, 2], kp[12, 2])), float(max(kp[15, 2], kp[16, 2]))
 
 
 def _dedup_boxes(boxes, confs, indices, iou_thr=0.65, contain_thr=0.85):
@@ -280,6 +326,7 @@ class SlotTracker:
         self._has_reid = (getattr(self.appearance, "net", None) is not None
                           or getattr(self.appearance, "gpu", None) is not None)
         self.local_detector = local_detector
+        self._pose_local = None
         self.n_searches = self.n_recovered = self.n_weak_recovered = 0
         self._search_stride = max(1, int(np.ceil(fps / 10)))
         self.reseed = max(1, int(round(reseed_s * fps)))   # lost this long: the slot may follow a newcomer
@@ -324,6 +371,7 @@ class SlotTracker:
         self.vel = [np.zeros(2)] * self.n
         self._P = [None] * self.n          # 4x4 Kalman covariance per slot
         self.ref_bh = [None] * self.n      # clean bounding-box height in image px
+        self.ref_sh_foot = [None] * self.n # clean shoulder-to-feet span in image px (pose)
         self.miss = [0] * self.n           # frames since the slot was last matched
         self.box = [None] * self.n         # last image box per slot
         self.votes = [0, 0]                # per side: detections in a row saying the partners' names are swapped
@@ -340,6 +388,7 @@ class SlotTracker:
         self._P[s] = np.diag([0.25, 0.25, 0.25, 0.25])
         if reset_bh:
             self.ref_bh[s] = None
+            self.ref_sh_foot[s] = None
 
     def change_court(self, court):
         """Reproject live positions and discard motion and scale from the old view."""
@@ -568,8 +617,54 @@ class SlotTracker:
     def detect(self, frame, detector):
         """Keep the normal threshold for assignment and identity learning.
         A detector without a separate proposal API is called exactly as before."""
-        propose = getattr(detector, "detect_candidates", None)
+        is_pose = bool(getattr(detector, "is_pose", False))
+        propose_pose = getattr(detector, "detect_pose_candidates", None)
         threshold = getattr(detector, "conf", None)
+        if is_pose and callable(propose_pose) and threshold is not None:
+            self._pose_local = getattr(detector, "detect_pose_local", None) if self.local_detector is not None else None
+            boxes, confs, kpts = detect_in_court(propose_pose, frame, self.court)
+            boxes = np.asarray(boxes).reshape(-1, 4)
+            confs = np.asarray(confs)
+            kpts = np.asarray(kpts).reshape(-1, 17, 3) if kpts is not None else None
+            far_fn = getattr(detector, "detect_pose_far", None)
+            froi = far_roi(self.court, frame.shape) if callable(far_fn) else None
+            if froi is not None:
+                base = court_roi(self.court, frame.shape) or (0, 0, frame.shape[1], frame.shape[0])
+                froi_area = (froi[2] - froi[0]) * (froi[3] - froi[1])
+                base_area = max(1, (base[2] - base[0]) * (base[3] - base[1]))
+                n_far_strong = 0
+                if len(boxes):
+                    s_idx = np.flatnonzero(confs >= threshold)
+                    if len(s_idx):
+                        s_xy = self.court.to_court(np.stack([(boxes[s_idx, 0] + boxes[s_idx, 2]) / 2, boxes[s_idx, 3]], 1))
+                        n_far_strong = sum(1 for xy in s_xy if self._on_court(xy) and xy[1] <= NET_Y)
+                if froi_area < 0.65 * base_area and (
+                        (froi[3] - froi[1]) < 0.38 * (base[3] - base[1]) or n_far_strong < self.per_side):
+                    fb, fc, fk = _detect_region(far_fn, frame, froi)
+                    if len(fb):
+                        fb = np.asarray(fb).reshape(-1, 4)
+                        fc = np.asarray(fc)
+                        fk = np.asarray(fk).reshape(-1, 17, 3) if fk is not None else None
+                        f_xy = self.court.to_court(np.stack([(fb[:, 0] + fb[:, 2]) / 2, fb[:, 3]], 1))
+                        keep_far = [i for i, xy in enumerate(f_xy) if self._on_court(xy) and xy[1] <= NET_Y + 0.5]
+                        if keep_far:
+                            boxes = np.concatenate([boxes, fb[keep_far]]) if len(boxes) else fb[keep_far]
+                            confs = np.concatenate([confs, fc[keep_far]]) if len(confs) else fc[keep_far]
+                            if kpts is not None and fk is not None:
+                                kpts = np.concatenate([kpts, fk[keep_far]]) if len(kpts) else fk[keep_far]
+                            kept = _dedup_boxes(boxes, confs, list(range(len(boxes))))
+                            boxes, confs = boxes[kept], confs[kept]
+                            if kpts is not None:
+                                kpts = kpts[kept]
+            strong = confs >= threshold
+            if self.local_detector is None:
+                return self.update(frame, boxes[strong], confs[strong],
+                                   keypoints=kpts[strong] if kpts is not None else None)
+            reserve = (boxes[~strong], confs[~strong], kpts[~strong] if kpts is not None else None)
+            return self.update(frame, boxes[strong], confs[strong], reserve=reserve,
+                               keypoints=kpts[strong] if kpts is not None else None)
+        self._pose_local = None
+        propose = getattr(detector, "detect_candidates", None)
         if self.local_detector is None or not callable(propose) or threshold is None:
             return self.update(frame, *detect_in_court(detector, frame, self.court))
         boxes, confs = detect_in_court(propose, frame, self.court)
@@ -602,6 +697,7 @@ class SlotTracker:
         have_weak = reserve is not None and len(reserve[0]) > 0
         if not can_crop and not have_weak:
             return
+        res_kpts = reserve[2] if (have_weak and len(reserve) > 2) else None
         eligible = []
         for s, last in enumerate(self._last_primary):
             if out[s] is not None or last is None:
@@ -617,8 +713,8 @@ class SlotTracker:
                 roi = self._search_roi(frame, pred, self.ref_bh[s], *pad)
                 # Try a weak box from the main pass before spending a second YOLO inference.
                 if have_weak and roi is not None:
-                    best = self._match_recovery(frame, out, s, pred, dt, roi, *reserve,
-                                                max_dist=2.8 if expired else 1.5)
+                    best = self._match_recovery(frame, out, s, pred, dt, roi, reserve[0], reserve[1],
+                                                kpts=res_kpts, max_dist=2.8 if expired else 1.5)
                     if best is not None:
                         self._kalman_update(s, best[1], dt, noisy=True)
                         out[s] = best
@@ -636,7 +732,8 @@ class SlotTracker:
                 roi = (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
                 dt = gap + self.miss[s]
                 pred, _, _ = self._kalman_predict(s, dt)
-                match = self._match_recovery(frame, out, s, pred, dt, roi, *reserve, bootstrap=True)
+                match = self._match_recovery(frame, out, s, pred, dt, roi, reserve[0], reserve[1],
+                                             kpts=res_kpts, bootstrap=True)
                 if match is not None:
                     self._kalman_update(s, match[1], dt, noisy=True)
                     out[s] = match
@@ -649,18 +746,21 @@ class SlotTracker:
             return
         self._last_search[s] = self._since
         self.n_searches += 1
-        local = _detect_region(self.local_detector, frame, roi)
-        best = self._match_recovery(frame, out, s, pred, dt, roi, *local)
+        local_fn = self._pose_local if callable(self._pose_local) else self.local_detector
+        local = _detect_region(local_fn, frame, roi)
+        lk = local[2] if len(local) > 2 else None
+        best = self._match_recovery(frame, out, s, pred, dt, roi, local[0], local[1], kpts=lk)
         if best is None:
             return
         self.n_recovered += 1
         self._kalman_update(s, best[1], dt, noisy=True)
         out[s] = best
 
-    def _estimate_occluded_feet(self, box, ci, exp_h, ref_pos, side, *, entering=False):
-        """When net/foreground cuts off legs, project feet from head + expected box height."""
+    def _estimate_occluded_feet(self, box, ci, exp_h, ref_pos, side, *, entering=False, sh_y=None, ref_sh_foot=None):
+        """When net/foreground cuts off legs, project feet from shoulders (if clear) or head + height."""
         cx = 0.5 * (box[0] + box[2])
-        estimate = self.court.to_court([[cx, box[1] + exp_h]])[0]
+        foot_y = (sh_y + ref_sh_foot) if (sh_y is not None and ref_sh_foot is not None) else (box[1] + exp_h)
+        estimate = self.court.to_court([[cx, foot_y]])[0]
         if not self._on_court(estimate, entering=entering) or (estimate[1] > NET_Y) != (side == 0):
             return ci, False
         d_raw = float(np.linalg.norm(ci - ref_pos))
@@ -668,7 +768,7 @@ class SlotTracker:
             return estimate, True
         return ci, False
 
-    def _match_recovery(self, frame, out, s, pred, dt, roi, boxes, confs, bootstrap=False, max_dist=1.5):
+    def _match_recovery(self, frame, out, s, pred, dt, roi, boxes, confs, kpts=None, bootstrap=False, max_dist=1.5):
         x0, y0, x1, y1 = roi
         prev = self.box[s]
         h = prev[3] - prev[1] if bootstrap else self.ref_bh[s]
@@ -678,7 +778,7 @@ class SlotTracker:
         min_ratio = 0.65 if bootstrap else 0.45
         dist_limit = min(max_dist, 0.45 + self.max_speed * min(dt, self.reseed if max_dist > 1.5 else self.reacquire_after) / self.fps)
         candidates = []
-        for box, conf in zip(boxes, confs):
+        for idx_b, (box, conf) in enumerate(zip(boxes, confs)):
             l, top, r, bot = box
             bh = bot - top
             # A person truncated by the crop often looks like a smaller player.
@@ -686,8 +786,13 @@ class SlotTracker:
                 continue
             cx = (l + r) / 2
             xy = self.court.to_court([[cx, bot]])[0]
-            if not bootstrap and bh < 0.85 * h and pred_top is not None and abs(top - pred_top) <= 0.25 * h:
-                xy, _ = self._estimate_occluded_feet(box, xy, h, ref_pos, side, entering=True)
+            sh_y, hip_c, ank_c = _pose_anchors(kpts[idx_b]) if kpts is not None else (None, 0.0, 0.0)
+            ank_missing = kpts is not None and (sh_y is not None or hip_c >= 0.45) and ank_c < 0.40
+            sh_cut = sh_y is not None and self.ref_sh_foot[s] is not None and bot - sh_y < 0.90 * self.ref_sh_foot[s]
+            if not bootstrap and (bh < 0.85 * h or sh_cut or (ank_missing and bh < 0.95 * h)) \
+                    and ((pred_top is not None and abs(top - pred_top) <= 0.25 * h) or sh_cut):
+                xy, _ = self._estimate_occluded_feet(box, xy, h, ref_pos, side, entering=True,
+                                                     sh_y=sh_y, ref_sh_foot=self.ref_sh_foot[s])
             if not self._on_court(xy, entering=True) or (xy[1] > NET_Y) != (s < self.per_side):
                 continue
             dist = np.linalg.norm(xy - pred)
@@ -716,11 +821,12 @@ class SlotTracker:
                 best, best_cost = (box, xy), cost
         return best
 
-    def update(self, frame, boxes, confs, *, reserve=None):
+    def update(self, frame, boxes, confs, *, reserve=None, keypoints=None):
         gap, self.gap = self.gap, 1
         self._since += 1
         self.swaps = []
         self.n_updates += 1
+        kpts = np.asarray(keypoints).reshape(-1, 17, 3) if keypoints is not None else None
         gate = 3.5 + self.max_speed * (gap - 1) / self.fps
         feet = np.stack([(boxes[:, 0] + boxes[:, 2]) / 2, boxes[:, 3]], 1) if len(boxes) else np.zeros((0, 2))
         cxy = self.court.to_court(feet) if len(feet) else np.zeros((0, 2))
@@ -822,19 +928,25 @@ class SlotTracker:
                         (prev_b[3] - prev_b[1]) if prev_b is not None else 0.0
                     )
                     if not occl and exp_h > 0:
-                        if i in overlaps and self.ref_bh[s] is not None and bh_i < 0.78 * self.ref_bh[s]:
-                            # legs hidden behind partner: estimate floor contact from head + expected height
-                            estimate = self.court.to_court([[feet[i, 0], boxes[i][1] + self.ref_bh[s]]])[0]
+                        sh_y, hip_c, ank_c = _pose_anchors(kpts[i]) if kpts is not None else (None, 0.0, 0.0)
+                        ank_missing = kpts is not None and (sh_y is not None or hip_c >= 0.45) and ank_c < 0.40
+                        sh_cut = sh_y is not None and self.ref_sh_foot[s] is not None and boxes[i][3] - sh_y < 0.90 * self.ref_sh_foot[s]
+                        if i in overlaps and self.ref_bh[s] is not None and (bh_i < 0.78 * self.ref_bh[s] or sh_cut or ank_missing):
+                            # legs hidden behind partner: estimate floor contact from shoulders (if clear) or head + height
+                            foot_y = (sh_y + self.ref_sh_foot[s]) if (sh_y is not None and self.ref_sh_foot[s] is not None) else (boxes[i][1] + self.ref_bh[s])
+                            estimate = self.court.to_court([[feet[i, 0], foot_y]])[0]
                             if self._on_court(estimate) and (estimate[1] > NET_Y) == (side == 0) \
                                     and np.linalg.norm(estimate - pred) < np.linalg.norm(ci - pred):
                                 ci, occl = estimate, True
                         elif prev_b is not None and (
                                 self.miss[s] <= 2 * gap
                                 or (self.ref_bh[s] is not None and self.miss[s] <= self.reacquire_after)):
-                            if bh_i < 0.88 * exp_h and abs(boxes[i][1] - prev_b[1]) <= 0.20 * exp_h \
+                            if (bh_i < 0.88 * exp_h or sh_cut or (ank_missing and bh_i < 0.95 * exp_h)) \
+                                    and (abs(boxes[i][1] - prev_b[1]) <= 0.20 * exp_h or sh_cut) \
                                     and (sim is None or sim >= self.STRANGER):
-                                # legs cut off by the net or lifted in a jump: keep floor estimate from head + expected height
-                                ci, occl = self._estimate_occluded_feet(boxes[i], ci, exp_h, self.pos[s], side)
+                                # legs cut off by the net or lifted in a jump: keep floor estimate from shoulders/head + height
+                                ci, occl = self._estimate_occluded_feet(boxes[i], ci, exp_h, self.pos[s], side,
+                                                                        sh_y=sh_y, ref_sh_foot=self.ref_sh_foot[s])
                     phys_dist = float(np.linalg.norm(ci - pred))
                     if i not in inside and phys_dist > step_out_gate:
                         continue
@@ -930,9 +1042,15 @@ class SlotTracker:
                 if side == 1 and not clear and not self._known(s) and i in inside and i not in recovered and s not in occluded_slots:
                     clear = not any(j != i and _overlap(boxes[i], boxes[j], pad=0.1 if j in cand else 0)
                                     for j in idx)
+                sh_y, hip_c, ank_c = _pose_anchors(kpts[i]) if kpts is not None else (None, 0.0, 0.0)
+                if clear and kpts is not None and (sh_y is not None or hip_c >= 0.45) and ank_c < 0.35:
+                    clear = False                 # ankles missing while torso visible -> legs truncated, do not corrupt height/ReID
                 if clear:
                     bh_i = float(boxes[i][3] - boxes[i][1])
                     self.ref_bh[s] = bh_i if self.ref_bh[s] is None else 0.85 * self.ref_bh[s] + 0.15 * bh_i
+                    if sh_y is not None and ank_c >= 0.50:
+                        sh_foot = float(boxes[i][3] - sh_y)
+                        self.ref_sh_foot[s] = sh_foot if self.ref_sh_foot[s] is None else 0.85 * self.ref_sh_foot[s] + 0.15 * sh_foot
                 if clear and (sim is None or sim >= self.SAME or not self._known(s)) \
                         and not self._partners_own(s, f, sim, 0.03):
                     self._learn(s, f)
@@ -976,7 +1094,7 @@ class SlotTracker:
             self.votes[side] = 0
             back = self._since - self.vote_from[side] + 1
             for arr in (self.pos, self.vel, self.box, self.miss, self._P, self.ref_bh,
-                        self._last_primary, self._last_search):
+                        self.ref_sh_foot, self._last_primary, self._last_search):
                 arr[a], arr[b] = arr[b], arr[a]
             used[a], used[b] = used[b], used[a]
             self.swaps.append((a, b, back))

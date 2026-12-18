@@ -91,3 +91,33 @@ Ví dụ với video mới, mỗi video chỉ chọn một tập. Dùng `--playe
 ```
 
 Tham số `--root` đứng trước collect, status hoặc pack và phải trùng với `--root` của training.review khi dùng thư mục khác. Trên máy mới cần cài dự án và Tkinter, tải weights bằng `python -m badminton_analytics.cli weights --dir weights`. Các công cụ training chạy từ thư mục gốc của mã nguồn.
+
+## 6. Chuẩn bị dữ liệu và fine-tune YOLO11n-Pose
+
+Tận dụng lại 500 ảnh đã duyệt khung người ở mục 2 (tạo nháp 17 khớp tự động trên từng khung đã duyệt, không ghi đè dữ liệu bbox cũ):
+
+```powershell
+Set-Location D:\Code\badminton-vision-analytics
+$py = 'D:\venvs\badminton\Scripts\python.exe'
+
+# 1. Tự tạo nháp 17 khớp xương từ các ảnh đã duyệt bbox
+& $py -m training.pose_dataset bootstrap
+& $py -m training.pose_dataset status
+
+# 2. Mở giao diện phóng to từng người để sửa khớp sai / đánh dấu khớp bị che
+& $py -m training.pose_review --split train --hard-first
+& $py -m training.pose_review --split val --hard-first
+& $py -m training.pose_review --split test --hard-first
+
+# 3. Đóng gói dữ liệu Pose cho Google Colab
+& $py -m training.pose_dataset pack
+```
+
+1. Tải `badminton_data/training/badminton_pose.zip` lên **My Drive/Badminton**.
+2. Mở Google Colab, tải lên [train_pose_colab.ipynb](train_pose_colab.ipynb), bật **GPU** và chạy tuần tự các ô.
+3. Tải model xuất ra (`pose_v1_<mã dữ liệu>.pt`) lưu vào `weights/pose_v1.pt` rồi kiểm thử:
+
+```powershell
+& $py -m badminton_analytics.cli analyze "D:\VID20261203194049.mp4" --players 4 --duration 20 --no-highlights --no-challenges --yolo weights/pose_v1.pt --out badminton_data/pose_v1_test.mp4
+```
+

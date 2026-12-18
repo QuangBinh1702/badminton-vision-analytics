@@ -565,5 +565,125 @@ def test_ref_bh_preserved_across_brief_miss_and_fixes_consecutive_truncated_fram
     assert out2[slot_p4] is not None and out2[slot_p4][1][1] > 3.2
 
 
+def test_pose_detector_uses_shoulder_anchor_when_ankles_hidden_and_racket_raised():
+    court = Court.coerce(CORNERS_IMG)
+    roi = court_roi(court, (1080, 1920))
+    ox, oy = (roi[0], roi[1]) if roi else (0, 0)
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    img = lambda x, y: court.to_image([[x, y]])[0]
+
+    def mk_person(x, y, h=140, w=28, ank_conf=0.95, top_pad=0.0, sh_off=30.0):
+        fx, fy = img(x, y)
+        b = [fx - w, fy - h - top_pad, fx + w, fy]
+        kp = np.zeros((17, 3), np.float32)
+        kp[5] = [fx - 10, (fy - h) + sh_off, 0.95]
+        kp[6] = [fx + 10, (fy - h) + sh_off, 0.95]
+        kp[11] = [fx - 8, (fy - h) + 75.0, 0.95]
+        kp[12] = [fx + 8, (fy - h) + 75.0, 0.95]
+        kp[15] = [fx - 8, fy - 4.0, ank_conf]
+        kp[16] = [fx + 8, fy - 4.0, ank_conf]
+        return b, kp
+
+    state = {"boxes": [], "kpts": []}
+
+    class FakePoseDet:
+        conf = 0.25
+        is_pose = True
+
+        def detect_pose_candidates(self, crop):
+            bs = np.array(state["boxes"], np.float64) - [ox, oy, ox, oy]
+            ks = np.array(state["kpts"], np.float32)
+            ks[:, :, 0] -= ox
+            ks[:, :, 1] -= oy
+            return bs, np.ones(len(bs)), ks
+
+        def detect_pose_local(self, crop):
+            return np.empty((0, 4)), np.empty(0), np.empty((0, 17, 3), np.float32)
+
+    det = FakePoseDet()
+    t = SlotTracker(4, court, fps=60, local_detector=det.detect_pose_local)
+    p1 = mk_person(1.5, 11.0, h=220)
+    p2 = mk_person(4.5, 11.0, h=220)
+    p4 = mk_person(4.5, 2.5, h=140)
+    for _ in range(6):
+        p3 = mk_person(2.0, 3.0, h=140)
+        state["boxes"] = [p1[0], p2[0], p3[0], p4[0]]
+        state["kpts"] = [p1[1], p2[1], p3[1], p4[1]]
+        out = t.detect(frame, det)
+    slot_p3 = 2 if np.allclose(out[2][0], p3[0]) else 3
+    assert t.ref_sh_foot[slot_p3] == pytest.approx(110.0)
+
+    # Net cuts P3 legs and P3 raises arm/racket overhead (box top jumps up 45px) while shoulders stay put
+    fx, fy_true = img(2.0, 3.0)
+    _, fy_cut = img(2.0, 1.2)
+    b_cut = [fx - 28, fy_true - 140 - 45.0, fx + 28, fy_cut]
+    kp_cut = p3[1].copy()
+    kp_cut[[15, 16], 2] = 0.15
+    state["boxes"] = [p1[0], p2[0], b_cut, p4[0]]
+    state["kpts"] = [p1[1], p2[1], kp_cut, p4[1]]
+    for _ in range(5):
+        t.skip()
+    out2 = t.detect(frame, det)
+    assert out2[slot_p3] is not None
+    assert out2[slot_p3][1][1] > 2.4
+    assert t.ref_bh[slot_p3] == pytest.approx(140.0)
+    assert t.ref_sh_foot[slot_p3] == pytest.approx(110.0)
+
+
+def test_pose_far_roi_crop_merges_far_players_when_main_pass_misses_them():
+    # Wide oblique court where far_roi height < 38% of court_roi height
+    wide_court = Court.coerce([[540, 560], [1300, 560], [1600, 1020], [240, 1020]])
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    img = lambda x, y: wide_court.to_image([[x, y]])[0]
+
+    def mk_box(x, y, h=110, w=25):
+        fx, fy = img(x, y)
+        b = [fx - w, fy - h, fx + w, fy]
+        kp = np.zeros((17, 3), np.float32)
+        kp[[5, 6, 11, 12, 15, 16], 0] = fx
+        kp[[5, 6], 1] = fy - h + 20
+        kp[[11, 12], 1] = fy - h + 55
+        kp[[15, 16], 1] = fy - 4
+        kp[[5, 6, 11, 12, 15, 16], 2] = 0.9
+        return b, kp
+
+    far_calls = []
+    near_boxes = [mk_box(1.5, 11.0, h=200), mk_box(4.5, 11.0, h=200)]
+    far_boxes = [mk_box(2.0, 3.0, h=110), mk_box(4.5, 2.5, h=110)]
+    roi = court_roi(wide_court, frame.shape)
+    ox, oy = (roi[0], roi[1]) if roi else (0, 0)
+
+    class FakeFarPoseDet:
+        conf = 0.25
+        is_pose = True
+
+        def detect_pose_candidates(self, crop):
+            bs = np.array([b for b, _ in near_boxes], np.float64) - [ox, oy, ox, oy]
+            ks = np.array([k for _, k in near_boxes], np.float32)
+            ks[:, :, 0] -= ox
+            ks[:, :, 1] -= oy
+            return bs, np.array([0.9, 0.9]), ks
+
+        def detect_pose_far(self, crop):
+            far_calls.append(crop.shape)
+            from badminton_analytics.players import far_roi
+            fx0, fy0, _, _ = far_roi(wide_court, frame.shape)
+            bs = np.array([b for b, _ in far_boxes], np.float64) - [fx0, fy0, fx0, fy0]
+            ks = np.array([k for _, k in far_boxes], np.float32)
+            ks[:, :, 0] -= fx0
+            ks[:, :, 1] -= fy0
+            return bs, np.array([0.75, 0.72]), ks
+
+        def detect_pose_local(self, crop):
+            return np.empty((0, 4)), np.empty(0), np.empty((0, 17, 3), np.float32)
+
+    det = FakeFarPoseDet()
+    t = SlotTracker(4, wide_court, fps=60, local_detector=det.detect_pose_local)
+    out = t.detect(frame, det)
+    assert len(far_calls) == 1
+    assert all(r is not None for r in out)
+
+
+
 
 

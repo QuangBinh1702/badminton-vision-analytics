@@ -6,6 +6,7 @@ import pytest
 from PIL import Image
 
 from training.dataset import SPLITS, difficulties, label_text, pack, save_review, write_json
+from training.pose_dataset import pack_pose, pose_draft_path, pose_label_text, save_pose_review
 
 
 def sample(root, name, split, color):
@@ -72,8 +73,37 @@ def test_model_option(cmd, func, monkeypatch):
 
 def test_notebook_syntax():
     from pathlib import Path
-    notebook = Path(__file__).parents[1] / "training/train_colab.ipynb"
-    for cell in json.loads(notebook.read_text(encoding="utf8"))["cells"]:
-        code = "".join(cell["source"])
-        if cell["cell_type"] == "code" and not code.startswith("%"):
-            compile(code, str(notebook), "exec")
+    for nb_name in ("training/train_colab.ipynb", "training/train_pose_colab.ipynb"):
+        notebook = Path(__file__).parents[1] / nb_name
+        for cell in json.loads(notebook.read_text(encoding="utf8"))["cells"]:
+            code = "".join(cell["source"])
+            if cell["cell_type"] == "code" and not code.startswith("%"):
+                compile(code, str(notebook), "exec")
+
+
+def test_pose_label_and_pack(tmp_path):
+    for split, color in zip(SPLITS, ["red", "green", "blue"]):
+        draft = sample(tmp_path, split, split, color)
+        jpg = draft.with_suffix(".jpg")
+        p_draft = pose_draft_path(jpg)
+        kpts = [[0.2 + 0.01 * k, 0.3 + 0.01 * k, 2 if k < 15 else 1] for k in range(16)] + [[0.0, 0.0, 0]]
+        items = [{"box": [0.1, 0.2, 0.5, 0.8], "keypoints": kpts}]
+        write_json(p_draft, {"seconds": 1.0, "flags": [], "items": items})
+        save_pose_review(p_draft, items)
+    # Detection pack ignores pose_*.json / pose_*.review completely
+    counts_det = None
+    with pytest.raises(ValueError, match="missing split"):
+        counts_det = pack(tmp_path)
+    assert counts_det is None
+
+    counts_pose = pack_pose(tmp_path)
+    assert dict(counts_pose) == {"train": 1, "val": 1, "test": 1}
+    with zipfile.ZipFile(tmp_path / "badminton_pose.zip") as archive:
+        yaml_txt = archive.read("data.yaml").decode("utf-8")
+        assert "kpt_shape:" in yaml_txt and "flip_idx:" in yaml_txt
+        lbl = archive.read("labels/train/train_0001.txt").decode("utf-8").split()
+        assert len(lbl) == 5 + 17 * 3
+        assert lbl[-3:] == ["0.00000000", "0.00000000", "0"]
+
+    with pytest.raises(ValueError, match="visibility"):
+        pose_label_text([{"box": [0.1, 0.2, 0.5, 0.8], "keypoints": [[0.2, 0.3, 9]] * 17}])
