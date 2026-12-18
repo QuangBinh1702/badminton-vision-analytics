@@ -21,9 +21,10 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .events import SHOT_LABELS
-from .render import COLORS, _font
+from .render import COLORS, _font, fit_name
 
 ACCENT = (40, 200, 255)            # BGR amber: the highlight colour
+MIN_TOUCH_SHOTS = 4                 # "softest hands" needs at least this many shots by the player
 PRE_S, POST_S = 0.9, 1.1           # real time shown before / after the contact
 
 
@@ -184,7 +185,10 @@ def highlight_frames(frames, states, k, hit, name, out_wh, fps, slow=3, labels=N
         box = boxes[i] if boxes[i] is not None else ref
         c = centre if box is None else np.array([(box[0] + box[2]) / 2, (box[1] + box[3]) / 2])
         if states[i].get("shuttle") is not None:
-            trail.append(np.asarray(states[i]["shuttle"], np.float32))
+            p = np.asarray(states[i]["shuttle"], np.float32)
+            if trail and np.hypot(*(p - trail[-1])) > 0.12 * np.hypot(*frame.shape[1::-1]):
+                trail.clear()                                # the track hopped to another shuttle: no line across the hall
+            trail.append(p)
         if i >= 2 and abs(i - k) <= 8:                       # motion echo: what moves leaves two fading copies behind
             frame = cv2.addWeighted(cv2.addWeighted(frame, 0.62, frames[i - 1], 0.38, 0), 0.8, frames[i - 2], 0.2, 0)
         x0, y0, k_ = camera(i)
@@ -279,26 +283,61 @@ def render_highlight(frames, states, k, hit, name, out_base, fps, width=1280, la
 
 # ---------------------------------------------------------------------------------------------- summary
 def awards(hits, players, names, landings=()):
-    """players: per slot dict(distance_m). -> dict(mvp=..., rows=[(title, name, value, slot)])."""
+    """Match awards from the analysis. hits: public hit dicts; players: per slot dict(distance_m);
+    landings: the line calls, if any ("in": the hitter's point, "out": the other side's).
+    Only what was seen counts: inferred hits are left out, and so are speeds still provisional.
+    MVP: most points won (a doubles pair shares the points the other side gives away, each player
+    keeps their own winners); without line calls, or on a tie, the player who did most - share of
+    the shots, hardest shot, distance covered, each against the best of the match.
+    -> dict(mvp=slot, wins, shots, fastest, touch, rows=[(title, name, value, slot)])."""
     n = len(names)
-    shots = [sum(h["slot"] == s for h in hits) for s in range(n)]
-    fastest = [max((h.get("speed_kmh", 0.0) for h in hits if h["slot"] == s), default=0.0) for s in range(n)]
-    at_net = [sum(h["slot"] == s and h.get("shot") in ("net", "drop") for h in hits) for s in range(n)]
+    side = lambda s: 0 if s < max(1, n // 2) else 1
+    seen = [h for h in hits if not h.get("inferred")]
+    shots = [sum(h["slot"] == s for h in seen) for s in range(n)]
+    fastest = [max((float(h["speed_kmh"]) for h in seen if h["slot"] == s and "speed_kmh" in h
+                    and not h.get("speed_provisional")), default=0.0) for s in range(n)]
+    touch = [sum(h["slot"] == s and h.get("shot") in ("net", "drop") for h in seen) for s in range(n)]
     wins = [0] * n
-    for ld in landings:                                 # in: the hitter's point; out: the other side's
-        if ld["call"] == "in":
+    for ld in landings:
+        if ld.get("call") == "in":
             wins[ld["slot"]] += 1
-        elif n == 2:
-            wins[1 - ld["slot"]] += 1
+        elif ld.get("call") == "out":
+            for s in range(n):
+                if side(s) != side(ld["slot"]):
+                    wins[s] += 1
     dist = [float(p["distance_m"]) for p in players]
-    runner, hitter = int(np.argmax(dist)), int(np.argmax(fastest))
-    touch = int(np.argmax([a / max(s, 1) for a, s in zip(at_net, shots)]))
-    mvp = int(np.argmax([w * 1000 + f + 0.01 * d for w, f, d in zip(wins, fastest, dist)]))
-    return dict(mvp=mvp, wins=wins, shots=shots, fastest=fastest, rows=[
-        ("CHẠY NHIỀU NHẤT", names[runner], f"{dist[runner]:.0f} m", runner),
-        ("CÚ ĐÁNH MẠNH NHẤT", names[hitter], f"{fastest[hitter]:.0f} km/h", hitter),
-        ("KHÉO TAY NHẤT", names[touch], f"{at_net[touch]}/{shots[touch]} cú bỏ nhỏ", touch),
-    ])
+    part = lambda v: [x / max(v) if max(v) > 0 else 0.0 for x in v]
+    did = [a + b + c for a, b, c in zip(part(shots), part(fastest), part(dist))]
+    mvp = int(np.argmax([10 * w + d for w, d in zip(wins, did)]))
+    runner = int(np.argmax(dist))
+    rows = [("CHẠY NHIỀU NHẤT", names[runner], f"{dist[runner]:.0f} m", runner)]
+    if max(fastest) > 0:
+        hitter = int(np.argmax(fastest))
+        rows.append(("CÚ ĐÁNH MẠNH NHẤT", names[hitter], f"{fastest[hitter]:.0f} km/h", hitter))
+    able = [s for s in range(n) if shots[s] >= MIN_TOUCH_SHOTS and touch[s] > 0]
+    if able:                            # a ratio over two or three shots says nothing
+        t = max(able, key=lambda s: (touch[s] / shots[s], touch[s]))
+        rows.append(("KHÉO TAY NHẤT", names[t], f"{touch[t]}/{shots[t]} cú bỏ nhỏ", t))
+    return dict(mvp=mvp, wins=wins, shots=shots, fastest=fastest, touch=touch, rows=rows)
+
+
+def public_awards(hits, players, names, landings=()):
+    """awards() for the stats file and the API: plain JSON, English keys, values with units."""
+    a = awards(hits, players, names, landings)
+    m = a["mvp"]
+    out = dict(mvp=dict(slot=m, name=names[m], wins=a["wins"][m], shots=a["shots"][m],
+                        fastest_kmh=round(a["fastest"][m], 1) or None,
+                        distance_m=round(float(players[m]["distance_m"]), 1)))
+    keys = {"CHẠY NHIỀU NHẤT": ("most_distance", "m"), "CÚ ĐÁNH MẠNH NHẤT": ("hardest_hit", "km/h"),
+            "KHÉO TAY NHẤT": ("best_touch", "net/drop shots")}
+    for title, name, value, slot in a["rows"]:
+        key, unit = keys[title]
+        number = (a["touch"][slot] if key == "best_touch" else
+                  round(a["fastest"][slot], 1) if key == "hardest_hit" else round(float(players[slot]["distance_m"]), 1))
+        out[key] = dict(slot=slot, name=name, value=number, unit=unit, label=title, text=value)
+        if key == "best_touch":
+            out[key]["shots"] = a["shots"][slot]
+    return out
 
 
 def summary_card(background, stats, names, thumbs=None):
@@ -326,15 +365,16 @@ def summary_card(background, stats, names, thumbs=None):
         y0 = h - S(70) - S(12) - th.shape[0]
         img[y0:y0 + th.shape[0], S(100):S(100) + th.shape[1]] = th
     texts += [((S(100), S(300)), "MVP", _font("Bold", S(64)), (255, 200, 40), "ls"),
-              ((S(100), S(350)), names[m], _font("Bold", S(36)), (255, 255, 255), "ls"),
+              ((S(100), S(350)), fit_name(names[m], _font("Bold", S(36)), S(400)), _font("Bold", S(36)), (255, 255, 255), "ls"),
               ((S(100), S(392)), (f"{a['wins'][m]} điểm thắng · " if sum(a["wins"]) else "") + f"{a['shots'][m]} cú đánh", _font("SemiBold", S(19)), (200, 215, 235), "ls"),
               ((S(100), S(422)), f"nhanh nhất {a['fastest'][m]:.0f} km/h", _font("SemiBold", S(19)), (200, 215, 235), "ls")]
     for i, (title, who, value, slot) in enumerate(a["rows"]):
         y = S(236) + i * S(124)
         cv2.rectangle(img, (S(560), y), (w - S(70), y + S(104)), (60, 44, 30), -1)
         cv2.circle(img, (S(592), y + S(72)), S(8), COLORS[slot % 4][::-1], -1, cv2.LINE_AA)
+        room = (w - S(96)) - _font("Bold", S(30)).getlength(value) - S(28) - S(612)
         texts += [((S(580), y + S(38)), title, _font("SemiBold", S(18)), (255, 200, 40), "ls"),
-                  ((S(612), y + S(82)), who, _font("Bold", S(30)), (255, 255, 255), "ls"),
+                  ((S(612), y + S(82)), fit_name(who, _font("Bold", S(30)), room), _font("Bold", S(30)), (255, 255, 255), "ls"),
                   ((w - S(96), y + S(78)), value, _font("Bold", S(30)), (255, 255, 255), "rs")]
     pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
     d = ImageDraw.Draw(pil)

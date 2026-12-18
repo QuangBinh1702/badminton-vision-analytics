@@ -54,6 +54,25 @@ def _blit(img, sprite, x, y, alpha=1.0):
     roi[:] = ((roi * inv + add) >> 8).astype(np.uint8)
 
 
+def fit_name(name, font, max_w):
+    """A player's name in at most max_w pixels of this font. Vietnamese names end in the given
+    name, so the words before it shrink to initials first (Nguyễn Thị Phương Thảo -> N. T. Phương
+    Thảo -> N. T. P. Thảo); only then is the end cut off with an ellipsis."""
+    if font.getlength(name) <= max_w:
+        return name
+    words = name.split()
+    for k in range(1, len(words)):
+        short = " ".join([w[0] + "." for w in words[:k]] + words[k:])
+        if font.getlength(short) <= max_w:
+            return short
+    if len(words) > 1 and font.getlength(words[-1]) <= max_w:
+        return words[-1]                # the given name alone, as players call each other
+    short = words[-1] if words else name
+    while len(short) > 1 and font.getlength(short + "…") > max_w:
+        short = short[:-1]
+    return short.rstrip() + "…"
+
+
 def speed_colour(kmh):
     """RGB accent for a shuttle speed: calm blue, then amber, then hot orange."""
     return (120, 200, 255) if kmh < 120 else (255, 200, 40) if kmh < 250 else (255, 120, 50)
@@ -295,8 +314,8 @@ class HUD:
         if len(shuttle_trail) > 1:
             for j in range(1, len(shuttle_trail)):
                 a, b = shuttle_trail[j - 1], shuttle_trail[j]
-                if a is None or b is None:
-                    continue
+                if a is None or b is None or np.hypot(*(b - a)) > 0.12 * np.hypot(self.w, self.h):
+                    continue                                # unseen, or the track hopped to another shuttle
                 th = max(1, int(S(5) * j / len(shuttle_trail)))
                 if hot:                                     # a struck-hard trail: wide amber glow under a white core
                     cv2.line(img, tuple(np.int32(a)), tuple(np.int32(b)), trail_col, th + S(6), cv2.LINE_AA)
@@ -318,6 +337,7 @@ class HUD:
             x1, y1, x2, y2 = boxes[i]
             cx = (x1 + x2) / 2
             name = self.names[i] if i < len(self.names) else f"P{i + 1}"
+            name = fit_name(name, self.f_tag, S(230))           # four long names stacked would cover the far court
             if tag_note is not None and tag_note[0] == i:
                 name = f"{name} · {tag_note[1]}"
             tw = self.f_tag.getlength(name)
@@ -369,9 +389,16 @@ class HUD:
             if mark is not None:
                 cv2.circle(img, (int(mark[0] * k), int(mark[1] * k)), S(18), colour, S(3), cv2.LINE_AA)
 
-        # --- distance panel (bottom-left)
+        # --- distance panel (bottom-left): the bars start after the longest name, which is shortened
+        # if need be (see fit_name), and the panel widens up to a limit to give them room
         n = len(players)
-        bw_, bh_ = S(520), S(70) + n * S(44)
+        key = tuple(self.names)
+        if getattr(self, "_row_names", (None,))[0] != key:
+            shown = [fit_name(nm, self.f_row, S(300)) for nm in self.names]
+            self._row_names = (key, shown, max([self.f_row.getlength(nm) for nm in shown] + [S(120)]))
+        _, shown, name_w = self._row_names
+        bar_x = S(46) + int(name_w) + S(16)
+        bw_, bh_ = max(S(520), bar_x + S(130) + S(90)), S(70) + n * S(44)
         bx1, by1 = S(20), self.h - bh_ - S(20)
         self._panel(img, bx1, by1, bx1 + bw_, by1 + bh_)
         texts.append(((bx1 + S(20), by1 + S(16)), self.labels["distance"], self.f_title, (170, 200, 230), "la"))
@@ -379,10 +406,10 @@ class HUD:
             y = by1 + S(58) + i * S(44)
             col = COLORS[i % 4]
             cv2.circle(img, (bx1 + S(28), y + S(12)), S(8), col[::-1], -1, cv2.LINE_AA)
-            name = self.names[i] if i < len(self.names) else f"P{i + 1}"
+            name = shown[i] if i < len(shown) else f"P{i + 1}"
             texts.append(((bx1 + S(46), y), name, self.f_row, (255, 255, 255), "la"))
             d = float(pl["distance_m"])
-            x0, x1_ = bx1 + S(190), bx1 + bw_ - S(90)
+            x0, x1_ = bx1 + bar_x, bx1 + bw_ - S(90)
             cv2.rectangle(img, (x0, y + S(5)), (x1_, y + S(19)), (90, 70, 55), -1)
             fill = int(x0 + (x1_ - x0) * min(1.0, d / self.dmax))
             cv2.rectangle(img, (x0, y + S(5)), (max(x0 + 1, fill), y + S(19)), col[::-1], -1)
@@ -476,10 +503,12 @@ class Overlay:
         else:
             self._speed += (speed_kmh - self._speed) * self._ease
         self.hud.court = self.court.at(frame_index)
-        return self.hud.draw(frame, t_s, n_hits, self._speed, players, list(self.trail), self.flash, list(self.spots),
+        tag = self._speed_tag(shuttle_xy if seen else None, speed_kmh, bool(new_hits))
+        # while the tag counts up to a new speed, the stats bar shows the same number, not a second one
+        bar = self._tag_val if tag is not None and speed_kmh is not None and self._tag_target == speed_kmh else self._speed
+        return self.hud.draw(frame, t_s, n_hits, bar, players, list(self.trail), self.flash, list(self.spots),
                              self.banner, self.shot, self.note,
-                             [dict(slot=s, text=text, t=age / self._fx_frames) for s, text, age in self.fx],
-                             self._speed_tag(shuttle_xy if seen else None, speed_kmh, bool(new_hits)))
+                             [dict(slot=s, text=text, t=age / self._fx_frames) for s, text, age in self.fx], tag)
 
     def _speed_tag(self, shuttle_xy, speed_kmh, new_hit):
         """Where the speed tag is this frame and how opaque. It appears when a shot's speed

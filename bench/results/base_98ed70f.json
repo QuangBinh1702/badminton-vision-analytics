@@ -1,0 +1,102 @@
+{
+ "huu_chinh": {
+  "court_err_cm": 960.8,
+  "tracked_pct": 51.1,
+  "shuttle_pct": 18.3,
+  "hits": 2,
+  "hits_per_min": 3.0,
+  "speed_pct": 0.0,
+  "cuts": 0,
+  "seconds": 71.7
+ },
+ "huy_nho": {
+  "court_err_cm": 1828.0,
+  "tracked_pct": 0.0,
+  "shuttle_pct": 45.8,
+  "hits": 0,
+  "hits_per_min": 0.0,
+  "speed_pct": 0.0,
+  "cuts": 9,
+  "seconds": 72.9
+ },
+ "huy_quan": {
+  "court_err_cm": 293.2,
+  "tracked_pct": 49.8,
+  "shuttle_pct": 29.1,
+  "hits": 12,
+  "hits_per_min": 18.0,
+  "speed_pct": 50.0,
+  "cuts": 0,
+  "seconds": 62.5
+ },
+ "img5931": {
+  "court_err_cm": null,
+  "tracked_pct": 8.1,
+  "shuttle_pct": 6.3,
+  "hits": 2,
+  "hits_per_min": 3.0,
+  "speed_pct": 0.0,
+  "cuts": 0,
+  "seconds": 140.8
+ },
+ "img5933": {
+  "court_err_cm": null,
+  "tracked_pct": 0.0,
+  "shuttle_pct": 59.7,
+  "hits": 0,
+  "hits_per_min": 0.0,
+  "speed_pct": 0.0,
+  "cuts": 0,
+  "seconds": 132.0
+ },
+ "pengo": {
+  "court_err_cm": null,
+  "tracked_pct": 87.8,
+  "shuttle_pct": 38.3,
+  "hits": 11,
+  "hits_per_min": 16.5,
+  "speed_pct": 72.7,
+  "cuts": 0,
+  "seconds": 55.5
+ },
+ "jo2024": {
+  "court_err_cm": null,
+  "tracked_pct": 100.0,
+  "shuttle_pct": 97.0,
+  "hits": 19,
+  "hits_per_min": 69.4,
+  "speed_pct": 94.7,
+  "cuts": 0,
+  "seconds": 16.8
+ },
+ "jo2022": {
+  "court_err_cm": null,
+  "tracked_pct": 100.0,
+  "shuttle_pct": 92.8,
+  "hits": 27,
+  "hits_per_min": 46.8,
+  "speed_pct": 100.0,
+  "cuts": 0,
+  "seconds": 19.5
+ },
+ "doubles": {
+  "court_err_cm": null,
+  "tracked_pct": 99.3,
+  "shuttle_pct": 81.9,
+  "hits": 39,
+  "hits_per_min": 68.7,
+  "speed_pct": 94.9,
+  "cuts": 1,
+  "seconds": 32.9
+ },
+ "odense": {
+  "court_err_cm": null,
+  "tracked_pct": 98.8,
+  "shuttle_pct": 82.7,
+  "hits": 31,
+  "hits_per_min": 45.4,
+  "speed_pct": 96.8,
+  "cuts": 5,
+  "seconds": 23.6
+ }
+}

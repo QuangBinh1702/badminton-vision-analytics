@@ -34,6 +34,7 @@ import numpy as np
 from .challenge import LandingDetector, describe, sequence_events
 from .court import SCENE_SPANS, CameraFollower, Court, scene_court, scene_frames
 from .events import SHOT_LABELS, SPEED_KEYS, HitSequencer, hit_candidates, hit_scores, set_flight
+from .highlights import public_awards
 from .models import Models, load_models
 from .players import detect_due, detect_stride, reacquire_frames, recourt, SlotTracker, finalize_tracks, smooth_window
 from .render import HUD, Overlay
@@ -52,7 +53,9 @@ def default_names(names, n):
 
 def public_hit(hit, names, fps, preview=None):
     """Internal hit record -> the JSON-friendly form used in updates and stats files.
-    preview: provisional speed fields to use while the hit has no final speed yet."""
+    preview: provisional speed fields to use while the hit has no final speed yet.
+    speed_unmeasured: the flight after this hit is known but could not be timed (see
+    HitSequencer._followed) - no speed will come, and a provisional one sent before is void."""
     out = dict(id=hit["id"], frame=hit["frame"], time_s=round(hit["frame"] / fps, 2), slot=hit["slot"],
                player=names[hit["slot"]], rally=hit["rally"], inferred=bool(hit["inferred"]),
                court_xy=[round(v, 2) for v in hit["court_xy"]], shuttle_xy=[round(v, 1) for v in hit["shuttle_xy"]],
@@ -61,7 +64,9 @@ def public_hit(hit, names, fps, preview=None):
         out.update({k: round(hit[k], 2) for k in SPEED_KEYS if k in hit})
         if "shot" in hit:
             out.update(shot=hit["shot"], target_xy=[round(v, 2) for v in hit["target_xy"]])
-    elif preview:
+    if hit.get("untimed"):
+        out["speed_unmeasured"] = True
+    elif "speed_kmh" not in hit and "shot" not in hit and preview:
         out.update({k: round(preview[k], 2) for k in SPEED_KEYS if k in preview}, speed_provisional=True)
         if "shot" in preview:
             out["shot"] = preview["shot"]
@@ -177,7 +182,7 @@ class LiveAnalyzer:
         self.stream = ShuttleStream(self.models.tracknet, self.wh, background, stride=shuttle_stride,
                                     exact_tail=exact_tail, all_blobs=True)
         self._bg = None if background is not None else RollingBackground(self.fps, device=self.models.device)
-        self.seq = HitSequencer(self.n_players, self.fps)
+        self.seq = HitSequencer(self.n_players, self.fps, frame_h=self.wh[1])
         self.cut_detector = CutDetector()
         self.cuts = []              # frames where a new scene starts (footage edited together), within the window
         self._all_cuts = []         # every cut since the start
@@ -201,6 +206,7 @@ class LiveAnalyzer:
         self.last_speed_kmh = None
         self.max_speed_kmh = None
         self._speed_frame = -1
+        self._speed_id, self._final_speed = None, (-1, None)     # who set last_speed_kmh; the latest final speed
         self._rally = 0
 
     # ------------------------------------------------------------------ input
@@ -412,7 +418,7 @@ class LiveAnalyzer:
             self._events.append((item["frame"], dict(type=kind, **body)))
         for hit in self.seq.hits[-2:]:              # final hits still waiting for a speed: report the preview
             pv = self._preview.get(hit["frame"])
-            if "speed_kmh" not in hit and pv and abs(self._preview_sent.get(hit["id"], -1e9) - pv["speed_kmh"]) >= 1.0:
+            if "speed_kmh" not in hit and not hit.get("untimed") and pv and abs(self._preview_sent.get(hit["id"], -1e9) - pv["speed_kmh"]) >= 1.0:
                 self._preview_sent[hit["id"]] = round(pv["speed_kmh"], 2)
                 self._events.append((hit["frame"], dict(type="hit_update", **public_hit(hit, self.names, self.fps, pv))))
         for f in range(self._committed, horizon):
@@ -452,11 +458,16 @@ class LiveAnalyzer:
                 self.n_hits -= 1
                 continue
             self._rally = max(self._rally, ev["rally"])
+            if ev.get("speed_unmeasured") and ev["id"] == self._speed_id:
+                self._speed_frame, self.last_speed_kmh = self._final_speed   # its provisional speed is void
+                self._speed_id = None
             if "speed_kmh" in ev:
+                if not ev.get("speed_provisional") and ev["frame"] >= self._final_speed[0]:
+                    self._final_speed = (ev["frame"], ev["speed_kmh"])
                 if not ev.get("speed_provisional"):
                     self.max_speed_kmh = max(self.max_speed_kmh or 0.0, ev["speed_kmh"])
                 if ev["frame"] >= self._speed_frame:
-                    self._speed_frame, self.last_speed_kmh = ev["frame"], ev["speed_kmh"]
+                    self._speed_frame, self.last_speed_kmh, self._speed_id = ev["frame"], ev["speed_kmh"], ev["id"]
         self._emitted += 1
         return LiveUpdate(frame_index=e, time_s=round(e / self.fps, 3), players=players, shuttle_xy=shuttle,
                           events=events, n_hits=self.n_hits, last_speed_kmh=self.last_speed_kmh,
@@ -470,10 +481,11 @@ class LiveAnalyzer:
 
     def summary(self):
         """Running totals in the same shape as the offline stats file."""
+        players = [dict(name=self.names[s], distance_m=round(float(self._dist[s]), 2)) for s in range(self.n_players)]
+        hits, landings = self.hits, [dict(ld) for ld in self.landing.landings]
         return dict(fps=self.fps, frames=self._emitted, court_corners=self.court.corners, courts=list(self.courts),
-                    players=[dict(name=self.names[s], distance_m=round(float(self._dist[s]), 2))
-                             for s in range(self.n_players)],
-                    hits=self.hits, challenges=[dict(ld) for ld in self.landing.landings], cuts=list(self._all_cuts),
+                    players=players, hits=hits, challenges=landings, awards=public_awards(hits, players, self.names, landings),
+                    cuts=list(self._all_cuts),
                     latency_frames=self.latency_frames, player_stride=self.player_stride,
                     detect_fps=round(self.fps / self.player_stride, 2),
                     detections_per_s=round(self.tracker.n_updates * self.fps / max(self.t, 1), 2))

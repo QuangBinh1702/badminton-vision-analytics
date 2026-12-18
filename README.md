@@ -106,8 +106,10 @@ Nếu log báo `low court-fit score` hoặc ảnh `*_court_check.jpg` lệch v�
     bộ ghi chỉ giữ 6 giây hình gần nhất cùng đoạn 2 giây quanh **hai cú hay nhất tính đến lúc đó**; cú nào bị vượt
     thì hình của nó được giải phóng. Bộ nhớ vì thế dừng ở khoảng 10 giây hình (~80 MB với 1080p) bất kể pha cầu
     dài bao lâu. Replay được dựng lần lượt từng cái ở tiến trình ưu tiên thấp. Dòng lệnh: `live ... --highlights DIR`.
-- **Thẻ tổng kết**: số cú đánh, số loạt đánh, thời lượng; **MVP** (nhiều điểm thắng nhất, hoà thì xét cú đánh nhanh
-  nhất); ba danh hiệu: chạy nhiều nhất, cú đánh mạnh nhất, khéo tay nhất (tỉ lệ cú bỏ nhỏ/lưới).
+- **Thẻ tổng kết**: số cú đánh, số loạt đánh, thời lượng; **MVP** (nhiều điểm thắng nhất; không có kết luận điểm hoặc
+  hoà thì xét người đóng góp nhiều nhất: tỉ lệ cú đánh, cú nhanh nhất, quãng đường); ba danh hiệu: chạy nhiều nhất,
+  cú đánh mạnh nhất, khéo tay nhất (tỉ lệ cú bỏ nhỏ/lưới, từ 4 cú trở lên). Cùng số liệu có trong `stats["awards"]` /
+  bản tin `end` (xem docs/INTEGRATION.md). Tên dài được rút gọn kiểu "N. T. P. Thảo" ở bảng thể lực và thẻ tổng kết.
 
 ## Nhiều góc máy trong một video (sân theo từng cảnh)
 Video ghép nhiều pha cầu, hoặc truyền hình đổi góc máy, có vị trí sân khác nhau ở mỗi cảnh. Sau mỗi lần cắt cảnh hệ

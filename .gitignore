@@ -1,12 +1,65 @@
+# Python
 __pycache__/
+*.py[cod]
 *.egg-info/
+.eggs/
 build/
 dist/
+.venv/
+venv/
+env/
+
+# Test / lint cache
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Trọng số mô hình (tải bằng get_weights.sh)
 weights/
+*.pt
+*.pth
+*.onnx
+*.engine
+
+# Video đầu vào
 samples/
+*.mp4
+*.mov
+*.MOV
+*.avi
+*.mkv
+
+# Dữ liệu server sinh ra lúc chạy
+badminton_data/
+
+# Kết quả phân tích
 *_cache.pkl
-*_analysed.mp4
 *_stats.json
 *_court_check.jpg
-.pytest_cache/
-badminton_data/
+*_highlights/
+
+# Benchmark: chỉ giữ số liệu .json và bench/courts/
+bench/demo/
+bench/runs/
+bench/baseline_*/
+
+# Bí mật / cấu hình cá nhân
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.claude/settings.local.json
+
+# IDE / hệ điều hành
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Log / file tạm
+*.log
+*.tmp

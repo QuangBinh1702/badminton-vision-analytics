@@ -16,7 +16,10 @@ from collections import deque
 import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
-from scipy.signal import savgol_filter
+from functools import lru_cache
+
+from scipy.ndimage import convolve1d
+from scipy.signal import savgol_coeffs
 
 from .court import NET_Y, W, L
 
@@ -535,6 +538,27 @@ def _interp(x, xp, fp, smooth=False):
     return np.interp(x, xp, fp)
 
 
+@lru_cache(maxsize=16)
+def _savgol_parts(win, order):
+    """Savitzky-Golay pieces that depend only on the window: the kernel, and for the ends the
+    least-squares polynomial fit over the first / last window as a matrix (it is linear in the data)."""
+    v = np.vander(np.arange(win, dtype=np.float64), order + 1)
+    fit = v @ np.linalg.pinv(v)                     # data -> fitted values at the same points
+    half = win // 2
+    return savgol_coeffs(win, order), fit[:half], fit[win - half:]
+
+
+def _savgol(x, win, order=2):
+    """scipy's savgol_filter(x, win, order, axis=0) in its default 'interp' mode, without working
+    out the kernel and polynomial-fitting both ends again on every call: live analysis smooths
+    every track of the window several times a second, and that was most of its CPU time."""
+    coeffs, head, tail = _savgol_parts(win, order)
+    y = convolve1d(x, coeffs, axis=0, mode="constant")
+    y[:len(head)] = head @ x[:win]
+    y[len(y) - len(tail):] = tail @ x[len(x) - win:]
+    return y
+
+
 def smooth_window(fps):
     """Length (odd, frames) of the Savitzky-Golay window that smooths player tracks: ~0.6 s."""
     return int(max(5, round(fps * 0.6)) // 2 * 2 + 1)
@@ -583,12 +607,8 @@ def finalize_tracks(records, fps, max_gap_s=1.0, breaks=(), hold=0):
             filled[idx[-1] + 1: idx[-1] + 1 + hold] = True
         win = smooth_window(fps)
         if filled.sum() > win:
-            xy_s = xy.copy()
-            bx_s = bx.copy()
-            for c in range(2):
-                xy_s[:, c] = savgol_filter(xy[:, c], win, 2)
-            for c in range(4):
-                bx_s[:, c] = savgol_filter(bx[:, c], max(5, win // 2 * 2 - 1), 2)
+            xy_s = _savgol(xy, win)
+            bx_s = _savgol(bx, max(5, win // 2 * 2 - 1))
         else:
             xy_s, bx_s = xy, bx
         step = np.linalg.norm(np.diff(xy_s, axis=0), axis=1)

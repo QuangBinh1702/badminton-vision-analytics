@@ -1,0 +1,41 @@
+{
+ "huu_chinh": {
+  "court_err_cm": 25.3,
+  "trusted": true,
+  "tracked_pct": 95.3,
+  "shuttle_pct": 69.8,
+  "hits": 33,
+  "hits_per_min": 49.5,
+  "speed_pct": 81.8,
+  "cuts": 0,
+  "moves": 0,
+  "calib_s": 47.5,
+  "seconds": 77.6
+ },
+ "huy_nho": {
+  "court_err_cm": 26.4,
+  "trusted": true,
+  "tracked_pct": 96.3,
+  "shuttle_pct": 42.8,
+  "hits": 16,
+  "hits_per_min": 24.0,
+  "speed_pct": 56.2,
+  "cuts": 3,
+  "moves": 0,
+  "calib_s": 42.4,
+  "seconds": 71.6
+ },
+ "huy_quan": {
+  "court_err_cm": 26.5,
+  "trusted": true,
+  "tracked_pct": 94.6,
+  "shuttle_pct": 46.0,
+  "hits": 17,
+  "hits_per_min": 25.5,
+  "speed_pct": 58.8,
+  "cuts": 0,
+  "moves": 0,
+  "calib_s": 43.9,
+  "seconds": 71.9
+ }
+}
