@@ -130,7 +130,7 @@
         <button id="pick">Chọn tệp…</button>
         <input type="file" id="file" accept="video/*" hidden>
       </div>
-      <div class="hint" id="srcinfo">Camera phải cố định, đặt sau một đầu sân và thấy đủ 4 góc sân.</div>
+      <div class="hint" id="srcinfo">Tốt nhất: máy cố định (chân máy), cao từ 2 m, đặt sau một đầu sân hoặc chéo góc và thấy gần hết sân. Thiếu góc sân (góc nằm ngoài khung hình) vẫn căn tay được ở bước 3. Máy đặt quá thấp (khoảng 1 m, sàn gần như nằm ngang trong hình) hiện chưa hỗ trợ.</div>
     </div>
 
     <div class="card">
@@ -147,7 +147,7 @@
       <h2>3 · Sân</h2>
       <div class="kv"><span>Độ khớp vạch sân</span><b id="fit">—</b></div>
       <div class="hint" id="courthint">Kéo 4 chấm tròn tới 4 góc ngoài cùng của sân nếu các vạch đỏ chưa trùng vạch sân.</div>
-      <div class="row" style="margin-top:10px"><button id="auto">Tự dò lại</button></div>
+      <div class="row" style="margin-top:10px"><button id="snap" title="Kéo các chấm cho gần đúng rồi bấm: vạch đỏ tự bám vào vạch sơn">Khớp vào vạch</button><button id="auto">Tự dò lại</button></div>
     </div>
 
     <div class="row">
@@ -275,7 +275,7 @@ $('m4').onclick = () => setMode(4);
 
 async function chooseSource(source, label) {
   if (S.running) return;
-  S.source = source; S.corners = null; S.lines = []; S.img = null;
+  S.source = source; S.corners = null; S.lines = []; S.img = null; S.autoFailed = false; S.placed = false; S.wide = false; S.view = null;
   $('start').disabled = true; setErr('');
   $('srcinfo').textContent = label;
   $('stagemsg').textContent = 'Đang đọc khung hình và dò sân…'; $('stagemsg').hidden = false;
@@ -287,37 +287,59 @@ async function chooseSource(source, label) {
     if (S.source !== source) return;
     S.img = img;
     await loadCourt(null);
-    $('stagemsg').hidden = true; $('start').disabled = false;
+    $('stagemsg').hidden = true; $('start').disabled = !canStart();
   } catch (e) { $('stagemsg').textContent = 'Không đọc được nguồn video'; setErr(e.message); }
 }
 
-async function loadCourt(corners) {
+const OUTSIDE_HINT = ' Góc sân bị khuất hoặc nằm ngoài khung hình thì cứ kéo chấm ra vùng tối bên ngoài, đến chỗ góc sân sẽ nằm.';
+async function loadCourt(corners, snap = false) {
   const source = S.source;
-  const r = await post('/api/court', { source, court: corners });
+  const r = await post('/api/court', { source, court: corners, snap });
   if (S.source !== source) return;
   S.frameSize = r.frame_size;
   if (r.found) { S.corners = r.corners; S.lines = r.lines; S.net = r.net; }
   else {                                  // nothing detected: start from a plausible trapezoid
     const [w, h] = r.frame_size;
     S.corners = [[w * .33, h * .5], [w * .67, h * .5], [w * .75, h * .93], [w * .25, h * .93]]; S.lines = []; S.net = null;
+    S.autoFailed = true; S.placed = false;      // a guess, not a court: no analysis until it has been placed
     return loadCourt(S.corners);
   }
-  const sc = r.score;
+  if (r.auto) S.autoFailed = false;
+  const sc = r.score, good = r.auto ? r.trusted : sc != null && sc >= .6;
   $('fit').textContent = sc == null ? '—' : Math.round(sc * 100) + '%';
-  $('fit').style.color = sc == null ? '' : sc >= .85 ? 'var(--accent)' : sc >= .6 ? 'var(--warn)' : 'var(--bad)';
-  $('courthint').textContent = sc != null && sc >= .85
-    ? 'Vạch đỏ đã trùng vạch sân. Có thể kéo các chấm tròn để chỉnh thêm.'
-    : 'Vạch đỏ chưa trùng vạch sân: kéo 4 chấm tròn tới 4 góc ngoài cùng của sân (vạch biên đôi).';
+  $('fit').style.color = sc == null ? '' : good && sc >= .55 ? 'var(--accent)' : sc >= .4 ? 'var(--warn)' : 'var(--bad)';
+  let hint;
+  if (S.autoFailed && !r.auto) hint = 'Không tự nhận ra sân (thường do máy đặt quá thấp hoặc chỉ thấy một phần sân). Kéo 4 chấm tới 4 góc ngoài cùng của sân rồi bấm "Khớp vào vạch".' + OUTSIDE_HINT;
+  else if (r.auto && r.trusted) hint = 'Đã tự nhận ra sân. Kiểm tra vạch đỏ trùng vạch sân; lệch thì kéo các chấm tròn rồi bấm "Khớp vào vạch".';
+  else if (r.auto) hint = 'Chưa chắc đây đúng là sân đang thi đấu (góc quay thấp, thiếu vạch hoặc nhiều sân cạnh nhau). Kiểm tra kỹ: lệch thì kéo 4 chấm tới 4 góc sân rồi bấm "Khớp vào vạch". Sân sai thì tốc độ, quãng đường và IN/OUT sẽ sai.' + OUTSIDE_HINT;
+  else if (good) hint = 'Vạch đỏ đã khớp vạch sân. Có thể chỉnh thêm hoặc bấm "Khớp vào vạch".';
+  else hint = 'Vạch đỏ chưa trùng vạch sân: kéo 4 chấm tới 4 góc ngoài cùng (vạch biên đôi), rồi bấm "Khớp vào vạch".' + OUTSIDE_HINT;
+  if (S.autoFailed && !S.placed) hint = 'Không tự nhận ra sân (thường do máy đặt quá thấp hoặc chỉ thấy một phần sân). Hình thang vàng chỉ là gợi ý: kéo 4 chấm tới 4 góc ngoài cùng của sân rồi bấm "Khớp vào vạch" – sau đó mới bắt đầu được.' + OUTSIDE_HINT;
+  $('courthint').textContent = hint;
+  $('start').disabled = !canStart();
+  S.wide = !(r.auto && r.trusted) || !insideFrame(S.corners);
+  setView();
   drawCalib();
 }
+const canStart = () => !!S.source && !!S.corners && !S.running && !(S.autoFailed && !S.placed);
+const insideFrame = cs => { const [w, h] = S.frameSize; return cs.every(([x, y]) => x >= 0 && x <= w && y >= 0 && y <= h); };
+// the area shown: the frame, plus a margin to drag corners into when the court is not fully in the picture
+function setView() {
+  const [w, h] = S.frameSize || [16, 9], m = S.wide ? 0.22 : 0;
+  let x0 = -m * w, y0 = -m * h, x1 = w * (1 + m), y1 = h * (1 + m);
+  for (const [x, y] of S.corners || []) { x0 = Math.min(x0, x - .09 * w); x1 = Math.max(x1, x + .09 * w); y0 = Math.min(y0, y - .07 * h); y1 = Math.max(y1, y + .07 * h); }
+  S.view = [Math.max(x0, -2 * w), Math.max(y0, -2 * h), Math.min(x1, 3 * w), Math.min(y1, 3 * h)];
+}
+$('snap').onclick = () => S.source && S.corners && !S.running && loadCourt(S.corners, true).catch(e => setErr(e.message));
 $('auto').onclick = () => S.source && !S.running && loadCourt(null).catch(e => setErr(e.message));
 
 // calibration canvas: frame + projected court + 4 draggable corners
 const cv = $('calib'), cx = cv.getContext('2d');
-function fitRect() {            // where the frame sits inside the 16:9 stage (object-fit: contain)
+function fitRect() {            // where the shown area (frame + margin) sits inside the 16:9 stage
   const r = cv.getBoundingClientRect(), [w, h] = S.frameSize || [16, 9];
-  const k = Math.min(r.width / w, r.height / h);
-  return { k, ox: (r.width - w * k) / 2, oy: (r.height - h * k) / 2, cw: r.width, ch: r.height };
+  const [x0, y0, x1, y1] = S.view || [0, 0, w, h];
+  const k = Math.min(r.width / (x1 - x0), r.height / (y1 - y0));
+  return { k, ox: (r.width - (x1 - x0) * k) / 2 - x0 * k, oy: (r.height - (y1 - y0) * k) / 2 - y0 * k, cw: r.width, ch: r.height };
 }
 function drawCalib() {
   const dpr = window.devicePixelRatio || 1, r = cv.getBoundingClientRect();
@@ -325,7 +347,9 @@ function drawCalib() {
   cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, r.width, r.height);
   if (!S.img || !S.frameSize) return;
   const f = fitRect(), [w, h] = S.frameSize, P = p => [f.ox + p[0] * f.k, f.oy + p[1] * f.k];
+  cx.fillStyle = S.wide ? '#1c2129' : '#000'; cx.fillRect(0, 0, r.width, r.height);
   cx.drawImage(S.img, f.ox, f.oy, w * f.k, h * f.k);
+  if (S.wide) { cx.strokeStyle = 'rgba(255,255,255,.35)'; cx.lineWidth = 1; cx.strokeRect(f.ox, f.oy, w * f.k, h * f.k); }
   cx.lineWidth = 2; cx.strokeStyle = '#ff3b3b';
   for (const l of S.lines) { cx.beginPath(); cx.moveTo(...P([l[0], l[1]])); cx.lineTo(...P([l[2], l[3]])); cx.stroke(); }
   if (S.net) { cx.setLineDash([6, 5]); cx.strokeStyle = '#ffffff'; cx.beginPath(); cx.moveTo(...P([S.net[0], S.net[1]])); cx.lineTo(...P([S.net[2], S.net[3]])); cx.stroke(); cx.setLineDash([]); }
@@ -351,11 +375,11 @@ cv.addEventListener('pointerdown', e => {
 });
 cv.addEventListener('pointermove', e => {
   if (drag < 0) return;
-  const f = fitRect(), r = cv.getBoundingClientRect(), [w, h] = S.frameSize;
-  S.corners[drag] = [Math.max(0, Math.min(w, (e.clientX - r.left - f.ox) / f.k)), Math.max(0, Math.min(h, (e.clientY - r.top - f.oy) / f.k))];
+  const f = fitRect(), r = cv.getBoundingClientRect(), [x0, y0, x1, y1] = S.view;
+  S.corners[drag] = [Math.max(x0, Math.min(x1, (e.clientX - r.left - f.ox) / f.k)), Math.max(y0, Math.min(y1, (e.clientY - r.top - f.oy) / f.k))];
   S.lines = []; S.net = null; drawCalib();
 });
-const endDrag = () => { if (drag < 0) return; drag = -1; loadCourt(S.corners).catch(e => setErr(e.message)); };
+const endDrag = () => { if (drag < 0) return; drag = -1; S.wide = true; S.placed = true; loadCourt(S.corners).catch(e => setErr(e.message)); };
 cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
 window.addEventListener('resize', () => { if (!S.running) drawCalib(); });
 
@@ -377,8 +401,8 @@ $('file').onchange = async e => {
 // ------------------------------------------------------------------ session
 function setRunning(on) {
   S.running = on;
-  $('start').disabled = on || !S.source; $('stop').disabled = !on;
-  for (const el of document.querySelectorAll('#sample, #url, #pick, #m2, #m4, #auto, #names input, #loop')) el.disabled = on;
+  $('start').disabled = on || !canStart(); $('stop').disabled = !on;
+  for (const el of document.querySelectorAll('#sample, #url, #pick, #m2, #m4, #auto, #snap, #names input, #loop')) el.disabled = on;
   $('calib').hidden = on; if (!on) { stopVideo(); $('live').hidden = true; } $('state').hidden = !on; $('delay').hidden = !on; $('stagehint').hidden = on;
   if (!on) { $('live').removeAttribute('src'); drawCalib(); }
 }
@@ -467,8 +491,12 @@ function onMessage(m) {
     if (m.names) { S.names = m.names; }
     if (m.status === 'running') { S.hits.clear(); S.calls.clear(); S.spots = []; S.trail = []; renderFeed(); renderCalls(); }   // a looped file starts over
   } else if (m.type === 'status') {
-    const map = { starting: 'Đang khởi động…', calibrating: 'Đang dò sân…', running: 'TRỰC TIẾP', finished: 'Đã kết thúc', stopped: 'Đã dừng', error: 'Lỗi' };
+    const map = { starting: 'Đang khởi động…', queued: 'Đang chờ lượt…', calibrating: 'Đang dò sân…', running: 'TRỰC TIẾP',
+                  reconnecting: 'Mất tín hiệu – đang kết nối lại…', finished: 'Đã kết thúc', stopped: 'Đã dừng', error: 'Lỗi' };
     setState(map[m.status] || m.status, m.status === 'running');
+    if (m.status === 'queued') { $('stagemsg').textContent = 'Máy chủ đang bận với người dùng khác. Bạn đang ở vị trí ' + (m.queue_position || '?') + ' trong hàng chờ – phân tích sẽ tự bắt đầu.'; $('stagemsg').hidden = false; }
+    if (m.status === 'reconnecting') { $('stagemsg').textContent = 'Luồng trực tiếp bị ngắt – đang thử kết nối lại (tối đa 1 phút)…'; $('stagemsg').hidden = false; }
+    if (m.status === 'running') $('stagemsg').hidden = true;
     if (m.status === 'calibrating') $('stagemsg').textContent = 'Đang dò sân và nạp mô hình…';
     if (m.status === 'error') { setErr(m.error); finish('Lỗi'); }
     if (m.status === 'finished' || m.status === 'stopped') finish(map[m.status]);
@@ -526,7 +554,7 @@ function renderFeed() {
   $('feed').innerHTML = hits.slice(0, 60).map((h, i) =>
     `<li><span class="n">#${hits.length - i}</span><span>${fmtTime(h.time_s)}</span>` +
     `<span class="who"><i style="background:${COLORS[h.slot % 4]}"></i>${esc(h.player)}${h.shot ? ` <span style="color:var(--muted)">· ${SHOT_VI[h.shot]}</span>` : ''}${h.inferred ? '<span class="tag" title="Cú đánh được suy ra từ luật luân phiên">suy ra</span>' : ''}</span>` +
-    (h.speed_kmh != null ? `<span class="spd"${h.speed_provisional ? ' title="Tạm tính từ cú đánh kế tiếp chưa được xác nhận"' : ''}>${h.speed_provisional ? '≈ ' : ''}${Math.round(h.speed_kmh)} km/h</span>` : `<span class="spd wait">đang tính…</span>`) + `</li>`).join('');
+    (h.speed_kmh != null ? `<span class="spd"${h.speed_provisional ? ' title="Tạm tính từ cú đánh kế tiếp chưa được xác nhận"' : ''}>${h.speed_provisional ? '≈ ' : ''}${Math.round(h.speed_kmh)} km/h</span>` : h.speed_unmeasured ? `<span class="spd wait" title="Đường bay sau cú này không bám liền được một quả cầu (bị che, hoặc lẫn với cầu khác): không đo tốc độ">—</span>` : `<span class="spd wait">đang tính…</span>`) + `</li>`).join('');
 }
 // ---- challenge list + evidence dialog
 const LINE_VI = { sideline: 'vạch biên dọc', baseline: 'vạch cuối sân', net: 'lưới' };

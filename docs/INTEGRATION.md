@@ -167,7 +167,7 @@ Dịch vụ **không có xác thực** – đặt sau reverse proxy / trong mạ
 | `GET` | `/api/challenges` | thư viện: mọi Challenge đã lưu (mới nhất trước), kèm đường dẫn `image`, `video` – còn nguyên sau khi phiên kết thúc và sau khi khởi động lại dịch vụ |
 | `GET` | `/api/challenges/{session}/{run}/{file}` | file minh chứng: `challenge_NN.jpg`, `challenge_NN.mp4` |
 | `DELETE` | `/api/challenges/{session}/{run}/{số}` | xoá một Challenge đã lưu (`số` = `id + 1`) |
-| `POST` | `/api/court` | dò sân tự động hoặc kiểm tra 4 góc cho một nguồn |
+| `POST` | `/api/court` | dò sân tự động hoặc kiểm tra 4 góc cho một nguồn; `"snap": true` kéo 4 góc đặt gần đúng vào vạch sơn |
 | `GET` | `/api/frame?source=…` | ảnh tĩnh của nguồn (để hiệu chỉnh sân) |
 | `POST` | `/api/uploads` | tải file video lên (multipart, trường `file`) → `source` |
 | `GET` | `/api/samples`, `/api/health` | danh sách video mẫu, tình trạng dịch vụ |
@@ -190,8 +190,13 @@ curl -X POST http://HOST:8000/api/sessions -H 'Content-Type: application/json' -
 | `realtime`, `loop` | true, false | chỉ cho nguồn là file: phát đúng tốc độ thật / lặp lại khi hết |
 | `preview_width` | 1280 | bề rộng hình preview (320–1920); nhỏ hơn thì nhẹ CPU và đường truyền hơn |
 | `preview_kbps` | 2500 | trần bitrate của preview H.264 |
+| `keep_alive` | false | **mới:** để phiên chạy tiếp khi không có ai kết nối. Mặc định, phiên không có WebSocket, không có người xem preview và không ai gọi `GET /api/sessions/{id}` trong 90 s sẽ tự dừng (tab bị đóng thì nhường chỗ). Backend chạy "bắn rồi quên" phải đặt `true` |
 
-Trả về `{"id", "status", "ws", "preview", "video", "video_codec", …}`. Mặc định tối đa 2 phiên cùng lúc (`--max-sessions`).
+Trả về `{"id", "status", "ws", "preview", "video", "video_codec", "queue_position", …}`. Mặc định tối đa 2 phiên chạy cùng lúc (`--max-sessions`). **Mới:** phiên thứ 3 trở đi không bị từ chối mà **xếp hàng** (`status: "queued"`, `queue_position` = 1, 2, …) và tự chạy khi có chỗ. Chỉ khi đã có 8 phiên chờ thì mới trả HTTP 429. `/api/health` có thêm `queued` và `max_queue`.
+
+Nguồn là URL: nếu luồng bị ngắt, máy chủ tự mở lại trong tối đa 60 s (`status: "reconnecting"`, `reconnects` đếm số lần). Nguồn URL là video ghi sẵn (http, HLS phát lại) thì kết thúc khi hết. Dịch vụ nhận ra loại nguồn trong 4 s đầu và trả `source_kind`: `file` / `recording` / `live`.
+
+`/api/court` trả thêm `auto` (sân do máy dò), `trusted` (máy dò có chắc không; `false` thì nên để người dùng kiểm tra) và `method` (`broadcast` / `any-view` / `manual`). Phiên trả `court_trusted` và `court_method` trong `hello`. Góc sân được phép nằm ngoài khung hình. Không tìm thấy sân thì `found: false`; tạo phiên mà không gửi `court` sẽ kết thúc với lỗi "court not found".
 Đường dẫn file trên máy chủ chỉ được nhận khi chạy với `--allow-local-paths`.
 
 ### Bản tin WebSocket
@@ -200,11 +205,11 @@ Mọi bản tin là JSON có trường `type`:
 | `type` | Khi nào | Nội dung |
 |---|---|---|
 | `hello` | khi kết nối, và mỗi lần phân tích (bắt đầu/lặp lại) | thông tin phiên: `fps`, `frame_size`, `names`, `court_corners`, `court_fit`, `device`, `player_stride`, `detect_fps`, `latency_frames`, `latency_s` |
-| `status` | đổi trạng thái | `status`: `calibrating` → `running` → `finished` / `stopped` / `error` (+ `error`) |
+| `status` | đổi trạng thái | `status`: (`queued` + `queue_position`) → `calibrating` → `running` (↔ `reconnecting`) → `finished` / `stopped` / `error` (+ `error`) |
 | `update` | mỗi khung hình | xem dưới |
 | `highlight` | replay của cú đánh hay nhất loạt đánh đã dựng xong (vài giây sau khi loạt đánh kết thúc) | cú đánh đó + `number`, `image`, `video`, `session`, `run`, `source`, `saved_at` |
 | `challenge` | minh chứng của một lần cầu chạm sân đã dựng xong và đã lưu (vài giây sau sự kiện `landing`) | các trường của `landing` + `image`, `video` (URL tương đối), `session`, `run`, `source`, `saved_at` |
-| `end` | hết nguồn | `summary`: tổng kết (người chơi, toàn bộ cú đánh, `challenges`) |
+| `end` | hết nguồn | `summary`: tổng kết (người chơi, toàn bộ cú đánh, `challenges`, `awards`) |
 
 Bản tin `update` (chính là `LiveUpdate.to_dict()` + `perf`):
 ```json
@@ -279,7 +284,8 @@ Mỗi cú đánh có nhiều nhất một `landing`. Đây là ước lượng t
 Loại cú đánh và replay:
 - Mỗi cú đánh có thêm `shot` (`serve`/`smash`/`clear`/`drop`/`drive`/`net`/`lift`) và `target_xy` (nơi cầu bay tới,
   mét trên sân) ngay khi biết cú đánh kế tiếp hoặc điểm rơi – cùng lúc với tốc độ, nên cũng có thể tới dạng tạm tính.
-  Đây là quy tắc kinh nghiệm, chưa được kiểm chứng với nhãn của người.
+  Đây là quy tắc kinh nghiệm, chưa được kiểm chứng với nhãn của người. Khi đường bay không đo được thời gian
+  (`speed_unmeasured`, xem dưới) chỉ còn `serve`/`net`/`lift` (nhận ra từ vị trí); các loại khác thì không có `shot`.
 - Bản tin `highlight` (chỉ ở dịch vụ): replay của cú hay nhất loạt đánh đã dựng xong. Gồm các trường của cú đánh đó
   + `number`, `image`, `video` (URL tương đối), `session`, `run`, `source`, `saved_at`. Danh sách đã lưu:
   `GET /api/highlights`; xoá: `DELETE /api/highlights/{session}/{run}/{number}`.
@@ -295,6 +301,23 @@ Loại cú đánh và replay:
   Nó chọn cú hay nhất trên toàn bộ pha cầu nhưng chỉ giữ khoảng 10 giây khung hình (6 giây gần nhất và đoạn quanh hai
   cú hay nhất tính đến lúc đó; ~8 MB mỗi giây với 1080p), nên bộ nhớ không tăng theo độ dài pha cầu.
 
+Danh hiệu cuối trận (`awards`): có trong file thống kê offline (`stats["awards"]`), `live.summary()` và
+bản tin `end` của dịch vụ. Ví dụ:
+```json
+"awards": {
+  "mvp": {"slot": 2, "name": "Trần Quốc Huy", "wins": 0, "shots": 10, "fastest_kmh": 146.2, "distance_m": 62.5},
+  "most_distance": {"slot": 2, "name": "Trần Quốc Huy", "value": 62.5, "unit": "m", "label": "CHẠY NHIỀU NHẤT", "text": "63 m"},
+  "hardest_hit": {"slot": 2, "name": "Trần Quốc Huy", "value": 146.2, "unit": "km/h", "label": "CÚ ĐÁNH MẠNH NHẤT", "text": "146 km/h"},
+  "best_touch": {"slot": 0, "name": "Nguyễn Hữu Chính", "value": 5, "shots": 13, "unit": "net/drop shots", "label": "KHÉO TAY NHẤT", "text": "5/13 cú bỏ nhỏ"}
+}
+```
+- `mvp`: nhiều điểm thắng nhất (`wins`, tính từ kết luận cầu trong/ngoài; ở đánh đôi, điểm do bên kia đánh hỏng
+  được tính cho cả hai người, cú ăn điểm trực tiếp tính riêng cho người đánh). Không có kết luận nào, hoặc hoà, thì
+  xét người đóng góp nhiều nhất: tỉ lệ cú đánh, cú nhanh nhất, quãng đường – mỗi thứ so với người cao nhất trận.
+- Chỉ tính cái thật sự thấy: cú đánh suy ra không tính, tốc độ tạm tính không tính.
+- `hardest_hit` không có khi trận không đo được tốc độ nào; `best_touch` chỉ có khi người đó đánh từ 4 cú trở lên
+  và có ít nhất một cú bỏ nhỏ/lưới.
+
 Sự kiện cú đánh:
 - `hit` – cú đánh mới. Được báo đúng ở bản tin của khung hình xảy ra cú đánh (`frame == frame_index`); riêng cú đánh
   **suy ra** (`inferred: true`, do luật luân phiên: hai cú liên tiếp cùng một bên nghĩa là đã sót một cú của bên kia)
@@ -304,6 +327,11 @@ Sự kiện cú đánh:
   gửi sớm với `speed_provisional: true` (tính từ cú kế tiếp khi nó mới được nhìn thấy, chưa xác nhận) – thường nằm
   ngay trong sự kiện `hit` – rồi một `hit_update` không có cờ đó mang giá trị chính thức (thường trùng hoặc lệch vài
   km/h). `last_speed_kmh` dùng cả giá trị tạm tính; `max_speed_kmh` chỉ tính giá trị chính thức.
+- `speed_unmeasured: true` – đã biết cú kế tiếp nhưng **không đo được tốc độ** và sẽ không có tốc độ cho cú này: cú
+  kế tiếp là cú suy ra và đường bay ngắn hơn 0,3 s, hoặc bộ bám cầu nhảy sang một quả cầu khác giữa đường bay (cầu
+  nằm trên sàn, cầu trong tay người, cầu của sân bên cạnh – hay gặp ở sân tập đông người). Nếu trước đó đã gửi tốc
+  độ tạm tính cho cú này thì `hit_update` mang cờ này thay thế nó: bỏ tốc độ đã hiện. Trước đây những đường bay
+  như vậy cho ra tốc độ 330–400 km/h ở video nghiệp dư.
   Hiếm khi `hit_update` cũng dời `frame`/`slot` của cú đánh gần nhất (tìm thấy ứng viên tốt hơn cho cùng một cú).
 - `hit_removed` – rút lại một `hit` đã báo (`id`): cầu chỉ bay lướt qua người chơi rồi chạm sân bên phía họ trong
   vòng 0,5 s, hoặc "cú đánh" phát sinh khi cầu đã nằm trên sân – không phải cú đánh. Cú đánh liền trước có thể nhận

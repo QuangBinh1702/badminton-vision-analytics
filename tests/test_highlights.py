@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 from badminton_analytics.events import SHOT_LABELS, classify_shot, set_flight
-from badminton_analytics.highlights import awards, highlight_frames, pick_highlights, render_highlight, summary_card
+from badminton_analytics.highlights import (awards, highlight_frames, pick_highlights, public_awards, render_highlight,
+                                            summary_card)
 
 
 @pytest.mark.parametrize("xy,height,dest,dest_h,flight,first,expected", [
@@ -50,11 +51,33 @@ def test_pick_highlights_prefers_smashes_and_winners():
 
 
 def test_awards_count_points_for_both_ways_of_winning():
-    hits = [_hit(0, 10, 0, 120, "net"), _hit(1, 40, 1, 300, "smash"), _hit(2, 70, 0, 90, "drop"), _hit(3, 99, 1, 80, "clear")]
+    hits = [_hit(0, 10, 0, 120, "net"), _hit(1, 40, 1, 300, "smash"), _hit(2, 70, 0, 90, "drop"), _hit(3, 99, 1, 80, "clear"),
+            _hit(4, 130, 0, 60, "clear"), _hit(5, 160, 1, 70, "clear"), _hit(6, 190, 0, 50, "net"), _hit(7, 220, 1, 90, "drop")]
     players = [dict(distance_m=30.0), dict(distance_m=45.0)]
     a = awards(hits, players, ["An", "Bình"], [dict(call="in", slot=0), dict(call="out", slot=0), dict(call="out", slot=0)])
     assert a["wins"] == [1, 2] and a["mvp"] == 1                    # An's winner; An's two errors are Bình's points
     assert [row[1] for row in a["rows"]] == ["Bình", "Bình", "An"]  # ran most, hit hardest, softest hands
+
+
+def test_awards_trust_only_what_was_seen():
+    players = [dict(distance_m=10.0), dict(distance_m=12.0)]
+    hits = [_hit(0, 10, 0, 120, "net"), _hit(1, 40, 1, 150, "clear"), dict(_hit(2, 70, 0, 400, "smash"), inferred=True),
+            dict(_hit(3, 99, 1, 420, "smash"), speed_provisional=True)]
+    a = awards(hits, players, ["An", "Bình"])
+    assert a["fastest"] == [120, 150] and a["shots"] == [1, 2]      # a guessed hit: not at all; a provisional speed: not its speed
+    assert [row[0] for row in a["rows"]] == ["CHẠY NHIỀU NHẤT", "CÚ ĐÁNH MẠNH NHẤT"]     # 1-2 shots each: no "softest hands"
+    assert a["mvp"] == 1                                            # no line calls: more of everything
+
+
+def test_awards_doubles_share_the_points_the_other_side_gives_away():
+    players = [dict(distance_m=d) for d in (20.0, 25.0, 30.0, 18.0)]
+    hits = [_hit(i, 10 + 30 * i, s, 100, "clear") for i, s in enumerate([0, 2, 1, 3, 0, 2])]
+    a = awards(hits, players, ["A", "B", "C", "D"], [dict(call="out", slot=2), dict(call="in", slot=0)])
+    assert a["wins"] == [2, 1, 0, 0] and a["mvp"] == 0              # C's error is a point for A and B; A's own winner
+    p = public_awards(hits, players, ["A", "B", "C", "D"], [dict(call="out", slot=2), dict(call="in", slot=0)])
+    assert p["mvp"]["name"] == "A" and p["mvp"]["wins"] == 2
+    assert p["most_distance"] == dict(slot=2, name="C", value=30.0, unit="m", label="CHẠY NHIỀU NHẤT", text="30 m")
+    assert p["hardest_hit"]["value"] == 100 and "best_touch" not in p
 
 
 def _clip(n=20, wh=(640, 360)):

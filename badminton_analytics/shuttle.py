@@ -411,17 +411,32 @@ class CutDetector:
         self.prev = None
         self.hist = deque(maxlen=history)
         self.change = 0.0           # how much the last frame differs from the one before it
+        self.moved = False          # the last frame looked like a cut but was the camera being moved
 
     def push(self, frame_bgr: np.ndarray, grey=None) -> bool:
         """grey: cut_gray(frame_bgr) when already computed (NetPrep)."""
         g = cut_gray(frame_bgr) if grey is None else grey
         d = 0.0 if self.prev is None else float(np.abs(g - self.prev).mean())
         drift = 0.0 if self.prev is None else abs(float((g - self.prev).mean()))
+        prev = self.prev if self.prev is not None else g
         self.prev, self.change = g, d
-        cut = len(self.hist) >= 5 and d > max(2.0, 6.0 * float(np.median(self.hist))) and drift < 0.5 * d
+        limit = max(2.0, 6.0 * float(np.median(self.hist))) if len(self.hist) >= 5 else None
+        cut = limit is not None and d > limit and drift < 0.5 * d
+        self.moved = False
+        if cut and self._camera_moved(prev, g, limit):
+            cut, self.moved = False, True
         if not cut:
             self.hist.append(d)
         return cut
+
+    @staticmethod
+    def _camera_moved(a, b, limit):
+        """A tripod knocked or a hand-held phone panning shifts the whole picture by a clear amount
+        while the picture stays the same (strong phase correlation). A cut to another view does not
+        correlate; a cut between rallies from the same fixed camera correlates without any shift."""
+        (dx, dy), resp = cv2.phaseCorrelate(a, b)
+        shift = float(np.hypot(dx, dy))
+        return resp >= 0.5 and 0.2 <= shift <= 0.25 * a.shape[1]
 
 
 

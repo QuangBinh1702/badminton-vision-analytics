@@ -80,6 +80,7 @@ def test_live_engine_agrees_with_offline(offline):
     assert [u.frame_index for u in updates] == list(range(n))
 
     hits = live.summary()["hits"]
+    assert live.summary()["awards"]["mvp"]["name"] in ("Near", "Far")      # the API carries the awards, as the card shows them
     assert [(h["frame"], h["player"], h["inferred"]) for h in hits] == \
            [(h["frame"], h["player"], h["inferred"]) for h in offline["hits"]]
     for a, b in zip(hits, offline["hits"]):
@@ -97,9 +98,13 @@ def test_live_engine_agrees_with_offline(offline):
                 if e.get("speed_provisional"):
                     provisional.setdefault(e["id"], e["speed_kmh"])
     final = {h["id"]: h["speed_kmh"] for h in hits if "speed_kmh" in h}
-    assert set(first) == set(final) and np.mean([lag == 0 for lag in first.values()]) >= 0.6
+    void = {h["id"] for h in hits if h.get("speed_unmeasured")}      # flight known but not timed: no speed after all
+    last = {e["id"]: e for u in updates for e in u.events if e["type"] in ("hit", "hit_update")}
+    assert all(last[i].get("speed_unmeasured") and "speed_kmh" not in last[i] for i in void & set(first))
+    assert set(first) - void == set(final) and np.mean([lag == 0 for lag in first.values()]) >= 0.6
     assert max(first.values()) <= 1.2 * fps
-    assert np.median([abs(provisional[i] - final[i]) for i in provisional]) < 1.0
+    assert np.median([abs(provisional[i] - final[i]) for i in provisional if i in final]) < 1.0
+    assert len(set(provisional) - set(final)) <= 0.25 * len(provisional)     # a preview rarely turns out void
     assert not any("speed_provisional" in h for h in hits)
     announced = [e["id"] for u in updates for e in u.events if e["type"] == "hit"]
     assert sorted(announced) == list(range(len(hits))) and updates[-1].n_hits == len(hits)
@@ -119,6 +124,7 @@ def test_shot_types_replays_and_summary(tmp_path):
     typed = [h for h in stats["hits"] if "shot" in h]
     assert len(typed) >= len(stats["hits"]) - 1 and {h["shot"] for h in typed} <= {"serve", "smash", "clear", "drop", "drive", "net", "lift"}
     assert stats["hits"][0]["shot"] == "serve"
+    assert stats["awards"]["mvp"]["name"] in ("Chou", "Lanier") and stats["awards"]["hardest_hit"]["unit"] == "km/h"
     best = stats["highlights"][0]                                  # the 361 km/h winner-type shot at 9.7 s
     assert best["frame"] == 293 and best["shot"] == "smash" and best["speed_kmh"] > 300
     assert 1 <= len(stats["highlights"]) <= 3 and all(h["shot"] != "serve" for h in stats["highlights"])
@@ -220,7 +226,7 @@ def test_server_api(tmp_path):
     from badminton_analytics.server import create_app
     client = TestClient(create_app(samples=os.path.dirname(VIDEO), weights=WEIGHTS, data=str(tmp_path)))
     assert client.get("/api/health").json()["status"] == "ok"
-    src = client.get("/api/samples").json()[0]["source"]
+    src = next(s["source"] for s in client.get("/api/samples").json() if s["source"].endswith(os.path.basename(VIDEO)))
     court = client.post("/api/court", json={"source": src}).json()
     assert court["found"] and court["score"] > 0.9 and len(court["lines"]) == 12
     bad = client.post("/api/court", json={"source": src, "court": [[600, 540], [1300, 560], [1400, 1010], [500, 1010]]}).json()
@@ -246,8 +252,8 @@ def test_server_api(tmp_path):
 
 @needs_assets
 def test_stopped_session_frees_its_slot(tmp_path):
-    """Stopping a session in mid-run must end its thread: a stuck one keeps counting towards
-    max_sessions, and the next start is refused with 'sessions already running'."""
+    """Stopping a session in mid-run must end its thread and free its slot: a start made while all
+    slots are busy waits in line ("queued") and begins as soon as the slot is free."""
     import time
     from fastapi.testclient import TestClient
     from badminton_analytics.server import create_app
@@ -258,16 +264,29 @@ def test_stopped_session_frees_its_slot(tmp_path):
             if client.get(f"/api/sessions/{sid}").json()["totals"].get("frames", 0) > 60:
                 break
             time.sleep(0.25)
-        assert client.post("/api/sessions", json=body).status_code == 429
+        again = client.post("/api/sessions", json=body)
+        assert again.status_code == 200
+        wid = again.json()["id"]
+        time.sleep(1.0)
+        waiting = client.get(f"/api/sessions/{wid}").json()
+        assert waiting["status"] == "queued" and waiting["queue_position"] == 1
+        assert client.get("/api/health").json()["queued"] == 1
         client.delete(f"/api/sessions/{sid}")
         for _ in range(120):
             if client.get(f"/api/sessions/{sid}").json()["status"] == "stopped":
                 break
             time.sleep(0.25)
         assert client.get(f"/api/sessions/{sid}").json()["status"] == "stopped"
-        again = client.post("/api/sessions", json=body)
-        assert again.status_code == 200
-        client.delete(f"/api/sessions/{again.json()['id']}")
+        for _ in range(120):                                  # the one in line takes the slot
+            if client.get(f"/api/sessions/{wid}").json()["status"] != "queued":
+                break
+            time.sleep(0.25)
+        assert client.get(f"/api/sessions/{wid}").json()["status"] in ("calibrating", "running")
+        client.delete(f"/api/sessions/{wid}")
+        for _ in range(120):
+            if client.get(f"/api/sessions/{wid}").json()["status"] == "stopped":
+                break
+            time.sleep(0.25)
 
 
 DOUBLES = os.path.join(ROOT, "samples", "test_doubles_2rallies_1080p.mp4")

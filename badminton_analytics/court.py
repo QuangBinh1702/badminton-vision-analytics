@@ -34,6 +34,8 @@ class Court:
     edited together, a broadcast changing angle) has one court per scene: the first Court carries
     the later ones in `scenes`, and `court.at(frame)` is the one to use for a frame."""
     hidden = False          # True: the camera has been turned away from the court (see CameraFollower)
+    trusted = True          # False: an automatic fit that may be wrong - ask for the corners
+    method = "manual"       # how the court was found: manual / broadcast / any-view
     scenes = ()             # [(first frame, Court)], ascending - only on the court of the first scene
 
     def __init__(self, img_corners: np.ndarray):
@@ -87,9 +89,15 @@ class Court:
         return img
 
     @classmethod
-    def detect(cls, frames_bgr):
-        """Auto-detect from a few frames of a static camera. Returns (Court, line-agreement score 0..1)."""
-        court, score, _, _ = detect_court(frames_bgr)
+    def detect(cls, frames_bgr, detector=None):
+        """Auto-detect from a few frames of a static camera at any angle (see court_auto.find_court).
+        Returns (Court, score 0..1); raises RuntimeError when no court is found."""
+        from .court_auto import find_court
+        court, score, info = find_court(frames_bgr, detector=detector)
+        if court is None:
+            raise RuntimeError("court not found - pass corners manually (--court)")
+        court.trusted = bool(info.get("trusted"))
+        court.method = info.get("method")
         return court, float(score)
 
     @property

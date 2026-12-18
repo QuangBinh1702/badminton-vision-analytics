@@ -1,0 +1,52 @@
+{
+ "img5931": {
+  "court_err_cm": null,
+  "error": "court not found - pass corners manually (--court)",
+  "seconds": 52.1
+ },
+ "img5933": {
+  "court_err_cm": null,
+  "error": "court not found - pass corners manually (--court)",
+  "seconds": 29.3
+ },
+ "jo2024": {
+  "court_err_cm": null,
+  "tracked_pct": 100.0,
+  "shuttle_pct": 97.0,
+  "hits": 19,
+  "hits_per_min": 69.4,
+  "speed_pct": 94.7,
+  "cuts": 0,
+  "seconds": 19.7
+ },
+ "jo2022": {
+  "court_err_cm": null,
+  "tracked_pct": 100.0,
+  "shuttle_pct": 92.8,
+  "hits": 27,
+  "hits_per_min": 46.8,
+  "speed_pct": 100.0,
+  "cuts": 0,
+  "seconds": 22.5
+ },
+ "doubles": {
+  "court_err_cm": null,
+  "tracked_pct": 99.3,
+  "shuttle_pct": 81.9,
+  "hits": 39,
+  "hits_per_min": 68.7,
+  "speed_pct": 94.9,
+  "cuts": 1,
+  "seconds": 36.1
+ },
+ "odense": {
+  "court_err_cm": null,
+  "tracked_pct": 98.8,
+  "shuttle_pct": 82.7,
+  "hits": 31,
+  "hits_per_min": 45.4,
+  "speed_pct": 96.8,
+  "cuts": 5,
+  "seconds": 27.3
+ }
+}

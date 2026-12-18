@@ -1,0 +1,66 @@
+{
+ "huu_chinh": {
+  "hits": 42,
+  "speed_pct": 83.3,
+  "shot_pct": 90.5,
+  "over300": 3,
+  "max_kmh": 338.0,
+  "mvp": null
+ },
+ "huy_nho": {
+  "hits": 16,
+  "speed_pct": 56.2,
+  "shot_pct": 56.2,
+  "over300": 1,
+  "max_kmh": 347.0,
+  "mvp": null
+ },
+ "huy_quan": {
+  "hits": 20,
+  "speed_pct": 70.0,
+  "shot_pct": 80.0,
+  "over300": 2,
+  "max_kmh": 349.0,
+  "mvp": null
+ },
+ "pengo": {
+  "hits": 11,
+  "speed_pct": 72.7,
+  "shot_pct": 72.7,
+  "over300": 1,
+  "max_kmh": 382.0,
+  "mvp": null
+ },
+ "jo2024": {
+  "hits": 19,
+  "speed_pct": 94.7,
+  "shot_pct": 94.7,
+  "over300": 1,
+  "max_kmh": 346.0,
+  "mvp": null
+ },
+ "jo2022": {
+  "hits": 27,
+  "speed_pct": 100.0,
+  "shot_pct": 100.0,
+  "over300": 0,
+  "max_kmh": 208.0,
+  "mvp": null
+ },
+ "doubles": {
+  "hits": 39,
+  "speed_pct": 94.9,
+  "shot_pct": 97.4,
+  "over300": 3,
+  "max_kmh": 397.0,
+  "mvp": null
+ },
+ "odense": {
+  "hits": 31,
+  "speed_pct": 96.8,
+  "shot_pct": 96.8,
+  "over300": 2,
+  "max_kmh": 348.0,
+  "mvp": null
+ }
+}

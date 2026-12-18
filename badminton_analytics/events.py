@@ -27,6 +27,7 @@ K = G / VT ** 2
 PLAYER_H = 1.75   # metres – used to turn the shuttle's image height into a contact height
 MIN_GAP_S = 0.28  # two hits cannot be closer than this
 RALLY_GAP_S = 1.0  # shuttle unseen for longer than this between two hits -> new rally
+INFERRED_MIN_FLIGHT_S = 0.3  # a flight to or from an inferred hit is timed only if at least this long
 SPEED_KEYS = ("speed_kmh", "avg_kmh", "dist_m", "flight_s")
 SHOTS = ("serve", "smash", "clear", "drop", "drive", "net", "lift")
 SHOT_LABELS = dict(serve="GIAO CẦU", smash="SMASH", clear="PHÔNG CẦU", drop="BỎ NHỎ", drive="TẠT CẦU", net="LƯỚI",
@@ -43,6 +44,37 @@ def _vel(xy, i, k):
 def hit_reach(fps) -> int:
     """Frames on each side of a frame that its hit score looks at."""
     return max(2, int(round(fps / 12)))  # ~80 ms
+
+
+def teleports(sh_xy, frame_h, ratio=5.0, min_pace=0.03):
+    """Frames where the track jumps from one thing to another rather than following one shuttle:
+    a step much faster than the steps on both sides of it. The tracker hops between shuttles (one
+    lying on the floor, one in a player's hand, the next court's), and seen as one track that hop
+    is a burst out of rest - a "hit" with an absurd speed. A real contact is no such step: whatever
+    the shuttle does at the racket, it keeps that pace for the next frames (a serve starts from rest
+    but goes on as fast), or it came in that fast.
+    -> bool array, True at the frame that starts the jump (index of the earlier detection)."""
+    vis = np.flatnonzero(~np.isnan(sh_xy[:, 0]))
+    out = np.zeros(len(sh_xy), bool)
+    if len(vis) < 3:
+        return out
+    pace = np.linalg.norm(np.diff(sh_xy[vis], axis=0), axis=1) / np.diff(vis)
+    pts = sh_xy[vis]
+    big = pace >= min_pace * frame_h
+    stray = np.zeros(len(pace), bool)   # out to something else for a few detections and back again:
+    for s in np.flatnonzero(big):       # the track itself goes on, nothing hopped
+        for t in range(s + 1, min(len(pace), s + 4)):
+            if big[t] and np.linalg.norm(pts[t + 1] - pts[s]) < min_pace * frame_h * (vis[t + 1] - vis[s]):
+                stray[s:t + 1] = True
+                break
+    for s in range(len(pace)):
+        if not big[s] or stray[s]:
+            continue
+        before, after = pace[max(0, s - 3):s], pace[s + 1:s + 4]
+        mb, ma = (np.median(before) if len(before) else 0.0), (np.median(after) if len(after) else 0.0)
+        if pace[s] > ratio * max(mb, ma):
+            out[vis[s]] = True
+    return out
 
 
 def hit_scores(sh_xy, fps, frame_h, breaks=()):
@@ -101,13 +133,15 @@ def hit_candidates(score, sh_xy, players, fps, min_gap_s=MIN_GAP_S):
     return sorted(kept)
 
 
-def classify_shot(xy, height, dest_xy, dest_height, flight_s, first=False):
+def classify_shot(xy, height, dest_xy, dest_height, flight_s, first=False, timed=True):
     """Name a shot from where it was hit, where it went and how long it took (court metres).
     A rule of thumb on the same coarse 3D estimates as the speed, not a trained classifier:
       serve  first hit of a rally, struck low
       net    from the forecourt to the forecourt          lift   from the forecourt to the back
       smash  struck overhead and fast (>= 70 km/h average) clear  to the back court, high and slow
       drop   from mid/back court to the forecourt         drive  anything else that is fast and flat
+    timed: False when the flight time is not to be trusted (see HitSequencer._followed): then only
+    serve, net and lift are told, and anything else is None.
     """
     da, db = abs(xy[1] - NET_Y_), abs(dest_xy[1] - NET_Y_)                # distance of each end from the net
     dist = float(np.hypot(np.hypot(dest_xy[0] - xy[0], dest_xy[1] - xy[1]), height - dest_height))
@@ -118,6 +152,8 @@ def classify_shot(xy, height, dest_xy, dest_height, flight_s, first=False):
         return "net"
     if da <= 2.8 and db >= 3.8:
         return "lift"
+    if not timed:                       # the flight time is not to be trusted: only what positions alone tell
+        return None
     if height >= 1.9 and da >= 2.0 and avg >= 70:
         return "smash"
     if db >= 3.8 and (avg < 55 or flight_s >= 0.8):
@@ -147,7 +183,9 @@ def set_flight(hit, dest_xy, dest_height, flight_s, speed=True):
                 hit.pop(key, None)
         else:
             hit["speed_kmh"] = float(v0 * 3.6)
-    hit["shot"] = classify_shot(hit["court_xy"], hit["height_m"], dest_xy, dest_height, flight_s, hit.get("first", False))
+    shot = classify_shot(hit["court_xy"], hit["height_m"], dest_xy, dest_height, flight_s, hit.get("first", False), timed=speed)
+    if shot is not None:
+        hit["shot"] = shot
     hit["target_xy"] = [float(v) for v in dest_xy]
 
 
@@ -166,8 +204,11 @@ class HitSequencer:
     height), so nothing older than the window is ever read.
     """
 
-    def __init__(self, n_players, fps, min_gap_s=MIN_GAP_S, rally_gap_s=RALLY_GAP_S):
-        self.n_players, self.fps = n_players, fps
+    def __init__(self, n_players, fps, min_gap_s=MIN_GAP_S, rally_gap_s=RALLY_GAP_S, frame_h=None):
+        """frame_h: picture height in pixels; with it, a hit whose flight the track does not follow
+        through (it jumps to another shuttle on the way) gets no speed. See teleports."""
+        self.n_players, self.fps, self.frame_h = n_players, fps, frame_h
+        self._sh, self._base = None, 0
         self.n_side = n_players // 2
         self.min_gap = int(min_gap_s * fps)
         self.rally_gap = rally_gap_s * fps
@@ -182,7 +223,7 @@ class HitSequencer:
     def fork(self):
         """A throw-away copy that continues from the current state (used to look ahead at
         candidates that are not final yet without touching the real sequence)."""
-        other = HitSequencer(self.n_players, self.fps)
+        other = HitSequencer(self.n_players, self.fps, frame_h=self.frame_h)
         other.min_gap, other.rally_gap = self.min_gap, self.rally_gap
         other.hits = [dict(h) for h in self.hits[-3:]]
         other.rally, other._next_id, other._break = self.rally, self._next_id, self._break
@@ -202,11 +243,28 @@ class HitSequencer:
 
     def _speed(self, a, b):
         """(Re)compute the speed and shot type of hit a from the following hit b."""
-        for key in SPEED_KEYS + ("shot", "target_xy"):
+        for key in SPEED_KEYS + ("shot", "target_xy", "untimed"):
             a.pop(key, None)
         if a["rally"] != b["rally"]:
             return
-        set_flight(a, b["court_xy"], b["height_m"], (b["frame"] - a["frame"]) / self.fps)
+        timed = self._followed(a, b)
+        set_flight(a, b["court_xy"], b["height_m"], (b["frame"] - a["frame"]) / self.fps, speed=timed)
+        if not timed:
+            a["untimed"] = True             # final: this hit gets no speed (not one still to come)
+
+    def _followed(self, a, b):
+        """Whether the flight a -> b can be timed: no inferred hit at either end of a short flight
+        (an inferred hit is a guess of when the missed hit was; next to the seen hit it was squeezed
+        in by, a few frames off make an absurd speed), and the track one shuttle all the way
+        between them - in a busy hall it hops to shuttles lying on the floor or flying on the next
+        court, and those hops made most of the absurd speeds. Right around each contact the track
+        may wobble (racket, hand, body) without that meaning anything, so that is not looked at."""
+        if (a["inferred"] or b["inferred"]) and b["frame"] - a["frame"] < INFERRED_MIN_FLIGHT_S * self.fps:
+            return False                    # squeezed in next to a seen hit: when it happened is a guess
+        if self._sh is None or self.frame_h is None:
+            return True
+        lo, hi = max(0, a["frame"] - self._base), min(len(self._sh), b["frame"] - self._base + 1)
+        return hi - lo < 3 or not teleports(self._sh[lo:hi], self.frame_h).any()
 
     def _infer_between(self, a_frame, i, opp_side, sh_xy, players, base):
         """Two consecutive hits on the same side => the opponent must have hit in between.
@@ -223,6 +281,7 @@ class HitSequencer:
         """Feed candidate at local index i (absolute frame base + i), in increasing frame order.
         -> list of (kind, hit): "hit" for a new hit, "hit_update" when an earlier hit got its speed
         or was replaced by a better candidate. Hit dicts are live objects from self.hits."""
+        self._sh, self._base = sh_xy, base
         out = self.hits
         all_slots = list(range(self.n_players))
         if out and self._break:
@@ -275,7 +334,7 @@ def detect_hits(sh_xy, players, fps, frame_h, min_gap_s=MIN_GAP_S, rally_gap_s=R
     """Whole-clip hit detection -> list of hit dicts (frame, slot, rally, inferred, court_xy,
     shuttle_xy, height_m and, when a following hit exists, speed_kmh / avg_kmh / dist_m / flight_s)."""
     score = hit_scores(sh_xy, fps, frame_h)
-    seq = HitSequencer(len(players), fps, min_gap_s, rally_gap_s)
+    seq = HitSequencer(len(players), fps, min_gap_s, rally_gap_s, frame_h=frame_h)
     for i in hit_candidates(score, sh_xy, players, fps, min_gap_s):
         seq.add(i, score[i], sh_xy, players)
     return seq.hits

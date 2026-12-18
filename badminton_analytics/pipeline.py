@@ -18,13 +18,14 @@ import cv2
 import numpy as np
 
 from .challenge import ChallengeRecorder, LandingDetector, describe, sequence_events, write_challenges
-from .court import SCENE_SPANS, Court, detect_court, scene_court, scene_frames
+from .court import SCENE_SPANS, CameraFollower, Court, scene_court, scene_frames
+from .court_auto import find_court, paint_masks
 from .events import SHOT_LABELS, HitSequencer, hit_candidates, hit_scores
-from .highlights import (PRE_S, POST_S, HighlightRecorder, highlight_frames, pick_highlights, rally_highlights,
-                         render_highlight, shot_score, summary_card)
+from .highlights import (PRE_S, POST_S, HighlightRecorder, highlight_frames, pick_highlights, public_awards,
+                         rally_highlights, render_highlight, shot_score, summary_card)
 from .live import LiveAnalyzer, LiveRenderer, analysis_step, default_names, player_state, public_hit
 from .models import load_models
-from .players import SlotTracker, detect_due, detect_stride, finalize_tracks, reacquire_frames
+from .players import SlotTracker, detect_due, detect_stride, finalize_tracks, reacquire_frames, recourt
 from .render import HUD, Overlay
 from .shuttle import CutDetector, NetPrep, ShuttleStream, clean_trajectory, court_shuttle, gap_frames, median_background
 
@@ -92,7 +93,7 @@ def sample_frames(cap, f0, f1, count=25, seek=None):
     return frames
 
 
-def calibrate_file(cap):
+def calibrate_file(cap, detector=None):
     """Court of a recording, from its first 10 s: the camera may be moved later on, and frames from
     all over the file then blur into a court that fits none of them. Only if the opening shows no
     convincing court (titles, a close-up) the whole file is sampled too.
@@ -104,17 +105,21 @@ def calibrate_file(cap):
         frames = sample_frames(cap, 0, end)
         if not frames:
             continue
-        try:
-            court, fit, _, mask = detect_court(frames)
-        except RuntimeError:
+        court, fit, info = find_court(frames, detector=detector)
+        if court is None:
             continue
-        if best is None or fit > best[1] + 0.05:
-            best = (court, float(fit), frames, mask)
-        if best[1] >= 0.85:
+        court.trusted, court.method = bool(info.get("trusted")), info.get("method")
+        if best is None or (court.trusted and not best[0].trusted) or fit > best[1] + 0.05:
+            best = (court, float(fit), frames, None)
+        if best[0].trusted:
             break
     if best is None:
         raise RuntimeError("court not found - pass corners manually (--court)")
-    return best
+    bg = np.median(np.stack(best[2]), axis=0).astype(np.uint8)
+    mask = np.zeros(bg.shape[:2], np.uint8)
+    for m in paint_masks(bg).values():
+        mask |= m
+    return best[:3] + (mask,)
 
 
 def replay_window(cap, f0, hit, tracks, sh_xy, fps, cuts=()):
@@ -133,6 +138,16 @@ def replay_window(cap, f0, hit, tracks, sh_xy, fps, cuts=()):
     states = [dict(box=tr["box"][f] if tr["valid"][f] else None, shuttle=None if np.isnan(sh_xy[f, 0]) else sh_xy[f])
               for f in range(a, a + len(frames))]
     return frames, states, hit["frame"] - a
+
+
+def _follow(tracker, court, moves, moved, at):
+    """The camera was moved (no cut): from frame `at` on the court is `moved` - as LiveAnalyzer._use_court."""
+    court.add_scene(at, moved)
+    moves.append((at, moved.corners))
+    old = tracker.court
+    tracker.change_court(moved)
+    for i in range(at, len(tracker.records)):
+        tracker.records[i] = recourt(tracker.records[i], moved, old)
 
 
 def _court_after_cut(video, frame, n_left, current, base_fit):
@@ -196,10 +211,13 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
     court = Court.coerce(court)
     cscore = None
     if court is None:
-        court, cscore, _, _ = detect_court(sample_frames(cap, f0, f1, seek=True))
-        log(f"court: auto-detected, line agreement {cscore:.2f}")
-        if cscore < 0.85:
-            log("WARNING: low court-fit score – check *_court_check.jpg and pass court corners if it is wrong")
+        court, cscore, info = find_court(sample_frames(cap, f0, f1, seek=True))
+        if court is None:
+            raise RuntimeError("court not found - pass corners manually (--court)")
+        court.trusted, court.method = bool(info.get("trusted")), info.get("method")
+        log(f"court: auto-detected ({court.method}), score {cscore:.2f}")
+        if not court.trusted:
+            log("WARNING: the court found may be wrong – check *_court_check.jpg and pass court corners if it is")
     else:
         log("court: manual corners")
     cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
@@ -221,14 +239,15 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
     if reuse and os.path.exists(cache):
         with open(cache, "rb") as fh:
             cached = pickle.load(fh)
-        if len(cached) != 7 or cached[5] != cache_key:
+        if len(cached) != 8 or cached[5] != cache_key:
             log("cache missing metadata or video, court or tracking settings changed: analysing again")
             cached = None
     if cached is not None:
-        records, sh_xy, n, cuts, scenes, _, search_stats = cached
+        records, sh_xy, n, cuts, scenes, _, search_stats, moves = cached
         for at, corners, fit in scenes:
-            court.add_scene(at, Court(np.float32(corners)))
             courts.append(dict(frame=at, corners=corners, fit=fit))
+        for at, corners in sorted(moves + [(c["frame"], c["corners"]) for c in courts[1:]]):
+            court.add_scene(at, Court(np.float32(corners)))          # camera moves and new scenes, in order
         log("loaded cached players + shuttle track")
     else:
         models = load_models(weights, device, yolo=yolo, tracknet=tracknet, detector=detector)
@@ -253,6 +272,8 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
         stream = ShuttleStream(models.tracknet, wh, bg, stride=stride, exact_tail=True, all_blobs=True)
         raw, cuts, cutter = [], [], CutDetector()
         base_fit = cscore
+        follower, follow_every = CameraFollower(), max(8, int(round(0.5 * fps)))   # as LiveAnalyzer
+        moves = []
         pool = ThreadPoolExecutor(max_workers=1)
         cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
         t0 = time.time()
@@ -271,6 +292,13 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
                     courts.append(dict(frame=fi - f0, corners=found.corners, fit=round(fit, 3)))
                     tracker.court, base_fit = found, fit
                     log(f"frame {fi - f0}: new camera position, court detected again (line agreement {fit:.2f})")
+                follower.reset()
+            elif (fi - f0) % follow_every == 0 and fi - f0 - scene0 >= follow_every:
+                moved = follower.check(fr, tracker.court)
+                if isinstance(moved, Court) and not tracker.court.hidden:
+                    at = max(scene0, fi - f0 - follow_every // 2)   # the move happened between two checks
+                    _follow(tracker, court, moves, moved, at)
+                    log(f"frame {fi - f0}: camera moved, court moved along")
             if detect_due(fi - f0, scene0, pstride) or tracker.wants_detection():
                 tracker.detect(fr, models.detector)
             else:
@@ -294,7 +322,7 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
             f"shuttle visible in {np.mean(~np.isnan(sh_xy[:, 0])) * 100:.0f}% of frames")
         with open(cache, "wb") as fh:
             scenes = [(c["frame"], c["corners"], c["fit"]) for c in courts[1:]]
-            pickle.dump((records, sh_xy, n, cuts, scenes, cache_key, search_stats), fh)
+            pickle.dump((records, sh_xy, n, cuts, scenes, cache_key, search_stats, moves), fh)
 
     # ---------------------------------------------------------------- 4. events
     if cuts:
@@ -302,7 +330,7 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
     tracks = finalize_tracks(records, fps, breaks=cuts, hold=pstride - 1)
     names = default_names(names, players)
     score = hit_scores(sh_xy, fps, wh[1], breaks=cuts)
-    seq, lands = HitSequencer(players, fps), LandingDetector(court, players, names, fps, wh)
+    seq, lands = HitSequencer(players, fps, frame_h=wh[1]), LandingDetector(court, players, names, fps, wh)
     events = sequence_events(seq, lands, score, hit_candidates(score, sh_xy, tracks, fps), sh_xy, tracks, 0, n,
                              cuts=cuts, final=True)
     hits, landings = seq.hits, lands.landings
@@ -327,6 +355,7 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
         shuttle=dict(visible_pct=round(float(np.mean(~np.isnan(sh_xy[:, 0])) * 100), 1),
                      xy=[None if np.isnan(p[0]) else [round(float(p[0]), 1), round(float(p[1]), 1)] for p in sh_xy]),
     )
+    stats["awards"] = public_awards(stats["hits"], stats["players"], names, landings)
     picks = rally_highlights(stats["hits"], landings) if highlights else []
     stats["highlights"] = []
     for j, hit in enumerate(picks):
@@ -421,7 +450,9 @@ def analyze_stream(source, out=None, *, jsonl=None, challenges=None, highlights=
             calib.append(fr)
         calib = calib[::max(1, len(calib) // 25)]
         court, cscore = Court.detect(calib)
-        log(f"court: auto-detected on the first {calib_s:.0f}s, line agreement {cscore:.2f}")
+        log(f"court: auto-detected on the first {calib_s:.0f}s ({court.method}), score {cscore:.2f}")
+        if not court.trusted:
+            log("WARNING: the court found may be wrong – pass court corners (--court) if it is")
         if isinstance(source, str) and os.path.exists(source):
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
     step = analysis_step(fps)
