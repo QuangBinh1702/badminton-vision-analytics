@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -102,13 +103,18 @@ def save_pose_review(draft: Path, items, skip: bool = False):
     })
 
 
-def pack_pose(root: Path, output: Path | None = None):
-    from PIL import Image
-    import yaml
+_COCO_KPTS = [
+    "nose", "left_eye", "right_eye", "left_ear", "right_ear",
+    "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
+    "left_wrist", "right_wrist", "left_hip", "right_hip",
+    "left_knee", "right_knee", "left_ankle", "right_ankle",
+]
+_COCO_SKELETON = [[a + 1, b + 1] for a, b in SKELETON]
 
-    output = output or root / "badminton_pose.zip"
-    if output.suffix.lower() != ".zip":
-        raise ValueError("Output must be a .zip file")
+
+def _collect_approved_pose(root: Path):
+    from PIL import Image
+
     accepted = []
     images, sources = set(), {}
     positives, counts = Counter(), Counter()
@@ -129,13 +135,25 @@ def pack_pose(root: Path, output: Path | None = None):
         images.add(sha)
         with Image.open(jpg) as im:
             im.verify()
+        with Image.open(jpg) as im:
+            w, h = im.size
         labels = pose_label_text(item["items"])
         counts[split] += 1
         positives[split] += bool(labels)
-        accepted.append((split, jpg, labels))
+        accepted.append((split, jpg, w, h, item["items"], labels))
     missing = [s for s in SPLITS if not positives[s]]
     if missing:
         raise ValueError(f"Review at least one image containing people in each missing split: {missing}")
+    return accepted, counts
+
+
+def pack_pose(root: Path, output: Path | None = None):
+    import yaml
+
+    output = output or root / "badminton_pose.zip"
+    if output.suffix.lower() != ".zip":
+        raise ValueError("Output must be a .zip file")
+    accepted, counts = _collect_approved_pose(root)
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_suffix(".zip.part")
     data_yaml = yaml.safe_dump({
@@ -148,10 +166,63 @@ def pack_pose(root: Path, output: Path | None = None):
     }, sort_keys=False)
     with zipfile.ZipFile(tmp, "w") as archive:
         archive.writestr("data.yaml", data_yaml)
-        for split, jpg, labels in accepted:
+        for split, jpg, _w, _h, _items, labels in accepted:
             name = f"{jpg.parent.name}_{jpg.stem}"
             archive.write(jpg, f"images/{split}/{name}.jpg")
             archive.writestr(f"labels/{split}/{name}.txt", labels)
+    tmp.replace(output)
+    print(f"{output} {dict(counts)} sha256={digest(output)}")
+    return counts
+
+
+def pack_coco_pose(root: Path, output: Path | None = None):
+    """Export approved 17-keypoint reviews to COCO keypoints JSON zip for MMPose / RTMPose."""
+    output = output or root / "badminton_pose_coco.zip"
+    if output.suffix.lower() != ".zip":
+        raise ValueError("Output must be a .zip file")
+    accepted, counts = _collect_approved_pose(root)
+    cat = {
+        "id": 1,
+        "name": "person",
+        "supercategory": "person",
+        "keypoints": _COCO_KPTS,
+        "skeleton": _COCO_SKELETON,
+    }
+    coco = {s: {"images": [], "annotations": [], "categories": [cat]} for s in SPLITS}
+    ann_id = 1
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_suffix(".zip.part")
+    with zipfile.ZipFile(tmp, "w") as archive:
+        for img_id, (split, jpg, w, h, items, _labels) in enumerate(accepted, 1):
+            name = f"{jpg.parent.name}_{jpg.stem}.jpg"
+            archive.write(jpg, f"{split}2017/{name}")
+            coco[split]["images"].append({"id": img_id, "file_name": name, "width": w, "height": h})
+            for person in items:
+                x1, y1, x2, y2 = person["box"]
+                bx, by = round(float(x1) * w, 2), round(float(y1) * h, 2)
+                bw, bh = round(float(x2 - x1) * w, 2), round(float(y2 - y1) * h, 2)
+                flat_kpts, n_vis = [], 0
+                for kx, ky, kv in person["keypoints"]:
+                    kv = int(kv)
+                    if kv > 0:
+                        flat_kpts.extend([round(float(kx) * w, 2), round(float(ky) * h, 2), kv])
+                        n_vis += 1
+                    else:
+                        flat_kpts.extend([0.0, 0.0, 0])
+                coco[split]["annotations"].append({
+                    "id": ann_id,
+                    "image_id": img_id,
+                    "category_id": 1,
+                    "bbox": [bx, by, bw, bh],
+                    "area": round(bw * bh, 2),
+                    "iscrowd": 0,
+                    "num_keypoints": n_vis,
+                    "keypoints": flat_kpts,
+                    "segmentation": [],
+                })
+                ann_id += 1
+        for split in SPLITS:
+            archive.writestr(f"annotations/person_keypoints_{split}2017.json", json.dumps(coco[split]))
     tmp.replace(output)
     print(f"{output} {dict(counts)} sha256={digest(output)}")
     return counts
@@ -279,9 +350,12 @@ def main():
     export = commands.add_parser("pack", help="Package approved pose reviews into badminton_pose.zip")
     export.add_argument("--output", type=Path)
 
+    coco = commands.add_parser("pack-coco", help="Package approved pose reviews into COCO JSON zip for RTMPose")
+    coco.add_argument("--output", type=Path)
+
     args = vars(parser.parse_args())
     cmd = args.pop("command")
-    {"bootstrap": bootstrap, "status": pose_status, "pack": pack_pose}[cmd](**args)
+    {"bootstrap": bootstrap, "status": pose_status, "pack": pack_pose, "pack-coco": pack_coco_pose}[cmd](**args)
 
 
 if __name__ == "__main__":

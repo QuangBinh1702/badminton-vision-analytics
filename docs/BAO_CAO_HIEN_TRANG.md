@@ -1,15 +1,18 @@
 # Báo cáo hiện trạng AI – Badminton Analytics v0.9.1
 
-Ngày đo ban đầu: 13/12/2026 · Commit: `98ed70f` · **Cập nhật 17/12/2026** sau 3 đợt khắc phục (mục 5 có số trước/sau; mục 6 ghi rõ cái gì đã sửa, cái gì chưa). Chi tiết từng đợt: `docs/KE_HOACH_TOI_UU.md`. Chưa commit.
+Ngày đo ban đầu: 13/12/2026 · Commit: `98ed70f` · Cập nhật 17/12/2026 sau 3 đợt khắc phục (mục 5.1–5.4) · **Cập nhật 19/12/2026**: đổi bộ dò người sang YOLOX-s + RTMPose, theo dõi định danh 4 người (mục 5.5, 6.3). Mục 6 ghi rõ cái gì đã sửa, cái gì chưa. Chi tiết từng đợt: `docs/KE_HOACH_TOI_UU.md`. **Các thay đổi 18–19/12 chưa commit.**
+
+> **Tóm tắt (19/12):** lỗi người thứ 4 ở sân xa bị mất tên hoặc bị đổi tên cho người khác đã **giảm rõ**: kiểm tra trên 3 đoạn video đánh đôi, đúng người tăng từ khoảng 80 % lên 91–92 %. Nhưng mới thử trên video của người phát triển nên **chưa chắc sẽ tốt như vậy ở sân khác**; nhóm cần thử trên video của mình (mục 5.5, 7).
 
 ## 1. Bản AI hiện tại
 
-Phân tích trận cầu lông từ **một camera cố định**, chạy **live** (mỗi khung hình một bản tin JSON, trễ cố định ~1,3 s) hoặc **offline** (video có overlay + `*_stats.json`). **Không train/fine-tune** – dùng model có sẵn + luật hình học/vật lý.
+Phân tích trận cầu lông từ **một camera cố định**, chạy **live** (mỗi khung hình một bản tin JSON, trễ cố định ~1,3 s) hoặc **offline** (video có overlay + `*_stats.json`). Đến 17/12 chỉ dùng model có sẵn + luật hình học/vật lý. **Từ 18–19/12 có fine-tune hai model (bộ dò người và ReID)**, xem bảng và mục 5.5; TrackNetV3 và dò sân vẫn chưa train.
 
 | Thành phần | Model / thuật toán |
 |---|---|
-| Phát hiện người | YOLO11n (lớp person, COCO) – mặc định 5 lần/giây (đơn), 10 lần/giây (đôi) |
-| Nhận lại người (giữ nhãn) | yolo26n-reid (ONNX) + histogram màu áo + Hungarian |
+| Phát hiện người | Mặc định trong code: `yolox_s.onnx` (Apache-2.0, ONNXRuntime), nếu thiếu thì YOLO11n-pose / YOLO11n (AGPL). Bản đã fine-tune trên ~500 ảnh nhãn tay của nhóm: `weights/yolox_s_badminton_v1.onnx` (truyền bằng `--yolo`). 5 lần/giây (đơn), 10 lần/giây (đôi). Ảnh đầy đủ 640 px nên người sân xa rất nhỏ; khi thiếu người ở nửa xa, tracker cắt nửa sân đó và dò lại |
+| Khung xương | RTMPose-s (ONNX), tùy chọn (`--pose none` để tắt) |
+| Nhận lại người (giữ nhãn) | yolo26n-reid (ONNX) + histogram màu áo + Hungarian. **Bản fine-tune tự giám sát `weights/reid_ft.onnx`** (cùng đồ thị ONNX, chỉ khác trọng số; chọn bằng `--reid`). File này **gửi riêng cho nhóm**, không nằm trong repo; mặc định vẫn là mạng gốc |
 | Theo dõi cầu | TrackNetV3 (checkpoint chính thức, 8 frame + ảnh nền median, 512×288) |
 | Hiệu chỉnh sân | Vạch trắng → Hough → khớp mô hình sân BWF → homography (tự động, sửa tay được) |
 | Cú đánh, tốc độ, loại cú | Luật quỹ đạo + luân phiên hai bên; tốc độ = mô hình lực cản bậc hai |
@@ -63,7 +66,7 @@ Chi phí theo khung hình (1080p đơn, GPU): ~12,9 ms/khung hình; khung hình 
 - Replay highlight mỗi pha cầu, thẻ tổng kết MVP; **MVP và danh hiệu có trong API** (`awards`, từ 17/12).
 - Dịch vụ HTTP/WebSocket + trang demo; nhận RTSP/RTMP/HLS/file; tự kết nối lại khi luồng đứt, xếp hàng khi hết chỗ (từ 17/12).
 - Tự dò sân cả góc chéo/góc ngang ở sân phong trào (từ 17/12; trước chỉ góc truyền hình).
-- Test tự động: 86 → **100 đạt** (17/12).
+- Test tự động: 86 → 100 đạt (17/12) → **157 đạt, 10 bỏ qua** (19/12).
 
 **Độ chính xác / ổn định bước đầu:**
 | Hạng mục | Kết quả |
@@ -133,6 +136,47 @@ Lưu ý: số cú đánh ở sân A là **số đếm, chưa phải độ chính
 
 Năng lực đồng thời (1080p 60 fps đôi, thời gian thực cần 30 fps/phiên): 1 phiên **30 fps** (VRAM 1,18 GB, GPU 35 %); 2 phiên 24,3 fps; 3 phiên 15,8 fps. Nút thắt là CPU/tiến trình Python chung, không phải GPU (GPU chỉ bận 35–59 %).
 
+### 5.5. Người thứ 4 (sân xa) bị mất tên / đổi tên khi đánh đôi (18–19/12)
+
+**Lỗi:** ở video đánh đôi, người đứng xa camera đôi lúc bị mất tên, hoặc hai người sân xa bị đổi tên cho nhau (P3 thành P4 và ngược lại) rồi giữ sai như vậy vài giây đến vài chục giây. Hai ví dụ cụ thể (video đính kèm, mục "Video dùng để kiểm tra" bên dưới):
+- `VID20261203194049.mp4`: người thứ 4 (sân xa) mất tên giây 12,7–14,1, giây 14,3 bị bắt nhầm sang người ngoài sân, đến giây 17,3 mới đúng lại.
+- `VID20261203201259.mp4`: từ giây ~153, hai người sân xa (nam áo xanh, nữ áo hồng) đổi chỗ rồi đứng sát nhau ~8 s, và bị đổi tên cho nhau.
+
+**Nguyên nhân:** phần mềm vẫn nhìn thấy người đó. Lỗi nằm ở chỗ nhận ra "người này là ai":
+1. Mạng nhận diện người có sẵn phân biệt kém hai người ở xa (nhỏ, mờ, áo gần giống nhau).
+2. Khi hai người đứng sát nhau, code không cho phép sửa lại tên, dù bằng chứng đã rất rõ là đang bị đổi nhầm.
+
+**Đã làm:**
+1. **Huấn luyện lại mạng nhận diện người** bằng chính video của mình (file `weights/reid_ft.onnx`, nhóm sẽ nhận riêng). Không cần ai gán nhãn: phần mềm tự học từ việc hai người cùng xuất hiện một lúc thì là hai người khác nhau.
+2. **Cho phép tự sửa tên** khi hai người đứng sát nhau mà bằng chứng rất rõ.
+3. **Tính vị trí chân người ở xa chính xác hơn** (tùy chọn `--perspective-height`, đang tắt mặc định).
+
+**Video dùng để kiểm tra** (đánh đôi, 1080p 60 fps, người phát triển gửi kèm; đáp án nằm trong `eval/identity/`, 4 góc sân trong `eval/courts/`):
+
+| Tên | File video | Đoạn dùng | Số điểm kiểm tra |
+|---|---|---|---|
+| A | `VID20261203194049.mp4` | giây 0–20 | 86 |
+| B | `VID20261205195615.mp4` | giây 90–120 | 80 |
+| C | `VID20261203201259.mp4` | giây 150–180 | 73 |
+
+**Kết quả:** người phát triển xem tay từng đoạn video rồi ghi "người này là ai" tại 239 thời điểm, sau đó so với kết quả của phần mềm.
+
+| Cấu hình | Tỉ lệ đúng người |
+|---|---|
+| Trước khi sửa | 80 % |
+| Sau khi làm việc 1 + 2 | 91 % |
+| Làm cả 1 + 2 + 3 | **92,5 %** |
+
+**Cần lưu ý trước khi tin con số:**
+- Chỉ thử trên 3 đoạn video trên (cùng một người quay). Mới có 239 điểm kiểm tra, ít, chênh vài phần trăm coi như nhiễu.
+- Phần lớn mức tăng đến từ **một lần đổi tên lớn** (đoạn C, giây ~153). Hai đoạn A và B gần như không đổi.
+- Hai trong ba đoạn thuộc video mà mạng nhận diện đã được huấn luyện, nên một phần mức tăng là do "đã quen sân đó". Video chưa từng thấy (A) gần như không tốt hơn. **Chưa thử ở sân khác.**
+- Các con số 91 % và 92,5 % ở trên là khi dùng mạng nhận diện mới `reid_ft.onnx`. Nếu chỉ dùng mạng cũ cộng việc 2: 89,5 % (tùy chọn 3 không giúp thêm, còn 86,6 %, chênh nhỏ coi như nhiễu). Tức là phần lớn lợi ích đến từ việc 2; mạng mới giúp thêm khoảng 1–6 điểm.
+- Mặc định chưa đổi: vẫn dùng mạng cũ và tùy chọn 3 vẫn tắt. Chờ nhóm thử thêm trên video của mình.
+- Đã thử một bộ theo dõi khác (kiểu ByteTrack) nhưng kém hơn (chỉ 61 % đúng) nên **không dùng và đã xóa khỏi code**.
+
+Chi tiết kỹ thuật (cách đo, từng thử nghiệm): `eval/identity/README.md`.
+
 ## 6. Còn cần cải thiện
 
 Đánh dấu: ✅ đã sửa (số ở mục 5) · ◐ sửa một phần · ✗ chưa.
@@ -149,7 +193,9 @@ Năng lực đồng thời (1080p 60 fps đôi, thời gian thực cần 30 fps/
 
 **6.3. Bắt người**
 - ✅ Video phong trào: theo dõi người 0–51 % → 94–96 %.
-- ◐ Đánh đôi tráo nhãn: 1 đoạn đi chéo kiểm bằng mắt không tráo; chưa đo có hệ thống.
+- ◐ Đánh đôi đổi tên nhầm: đã giảm rõ (đúng người khoảng 80 → 91–92 %, mục 5.5) nhưng mới thử trên video của người phát triển. Cần thử trên video và sân khác của nhóm.
+- ◐ Mặc định chưa đổi: mạng nhận diện mới (`reid_ft.onnx`) và `--perspective-height` đang để tuỳ chọn, chờ thử thêm.
+- ✗ Người đứng ngoài sân (khán giả, trọng tài) đôi lúc vẫn bị nhầm là người chơi; để sửa hẳn cần huấn luyện lại bộ phát hiện người (phải gán tay khoảng 500 ảnh).
 - ✗ Quãng đường tính từ đáy bbox (bật nhảy cộng thêm, dao động ±25 %).
 - ✗ Live đếm ít cú hơn offline ở Hữu Chính (31–33 so với 42).
 
@@ -172,10 +218,18 @@ Năng lực đồng thời (1080p 60 fps đôi, thời gian thực cần 30 fps/
 - ✗ Challenge: kết quả chậm tới 2 s; pha sát vạch cuối sân xa hay "chưa chắc chắn"; chưa áp dụng luật ô giao cầu.
 
 **6.7. Khác**
-- ✗ YOLO11 là AGPL-3.0 → dùng thương mại cần license Ultralytics hoặc thay bộ dò người.
+- ◐ YOLO11 là AGPL-3.0. Đã có đường thay thế Apache-2.0: YOLOX-s + RTMPose-s qua ONNXRuntime (mặc định khi có `weights/yolox_s.onnx`, không nạp `ultralytics`). Còn cần kiểm giấy phép của từng file weights/dữ liệu huấn luyện, và TrackNet/yolo26n-reid (nguồn tải khác) trước khi dùng thương mại.
 - ✗ Chưa có đăng nhập; máy chủ có thể bị bắt mở URL tuỳ ý (SSRF) → cần đăng nhập + danh sách nguồn được phép trước khi mở ra internet.
 
-## 7. Cách đo lại
+## 7. Việc cần làm tiếp
+1. **Nhóm thử trên video của mình** (nhất là sân khác, camera khác): chạy với và không có mạng mới, xem tên P1–P4 có ổn định hơn không. Lệnh:
+   `badminton-analytics analyze video.mp4 --players 4 --yolo weights/yolox_s_badminton_v1.onnx --reid weights/reid_ft.onnx`
+   (bỏ `--reid ...` để chạy bản cũ; thêm `--perspective-height` để thử tùy chọn 3). File `reid_ft.onnx` nhận riêng từ người phát triển, đặt vào thư mục `weights/`.
+2. Nếu thấy tốt hơn thì đổi hai thứ này thành mặc định.
+3. Nếu ở sân mới vẫn nhầm nhiều: huấn luyện thêm mạng nhận diện trên video của sân đó (không cần gán nhãn, hướng dẫn trong `training/README.md`).
+4. Các mục ✗ ở mục 6 chưa đổi.
+
+## 8. Cách đo lại
 ```bash
 nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv -lms 200 > gpu.csv &
 /usr/bin/time -v badminton-analytics live samples/test_japan_open_2024.mp4 --summary sum.json

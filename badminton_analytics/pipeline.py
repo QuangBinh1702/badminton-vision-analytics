@@ -176,7 +176,7 @@ def _court_after_cut(video, frame, n_left, current, base_fit):
 
 def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0.0, duration=None,
                   stride=8, detect_fps=None, render=True, challenges=True, highlights=True, reuse=False, weights=None, device=None,
-                  detector=None, yolo=None, tracknet=None, log=_log, local_search=True):
+                  detector=None, yolo=None, pose=None, tracknet=None, log=_log, local_search=True, perspective_height=False, reid=None):
     """Whole-clip analysis of a fixed-camera recording.
 
     Writes <out stem>_stats.json and <out stem>_court_check.jpg, plus the annotated video `out`
@@ -193,6 +193,8 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
            interpolated, and the shuttle is tracked on every frame.
     reuse: reuse detections cached by a previous run (<out stem>_cache.pkl) to redo events/rendering.
     local_search: recover recent misses from weak detections and small crops when supported.
+    perspective_height: judge a player's height in the picture by where he stands (see SlotTracker);
+           better on our labelled clips (eval/identity/README.md), off until more footage is labelled.
     """
     out = out or os.path.splitext(video)[0] + "_analysed.mp4"
     stem = os.path.splitext(out)[0]
@@ -233,8 +235,16 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
     if yolo and detector is None and os.path.isfile(yolo):
         from .models import _sha256
         model_key = (os.path.abspath(yolo), _sha256(yolo))
+    pose_key = pose
+    if pose and detector is None and os.path.isfile(pose):
+        from .models import _sha256
+        pose_key = (os.path.abspath(pose), _sha256(pose))
+    reid_key = reid
+    if reid and os.path.isfile(reid):
+        from .models import _sha256
+        reid_key = (os.path.abspath(reid), _sha256(reid))
     cache_key = (os.path.abspath(video), os.stat(video).st_mtime_ns, f0, f1, players, stride, pstride, court.corners,
-                 local_search, detector is None, model_key, TRACKER_CACHE_VERSION)
+                 local_search, detector is None, model_key, TRACKER_CACHE_VERSION, pose_key, bool(perspective_height), reid_key)
     cached, n_det = None, None
     if reuse and os.path.exists(cache):
         with open(cache, "rb") as fh:
@@ -250,7 +260,7 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
             court.add_scene(at, Court(np.float32(corners)))          # camera moves and new scenes, in order
         log("loaded cached players + shuttle track")
     else:
-        models = load_models(weights, device, yolo=yolo, tracknet=tracknet, detector=detector)
+        models = load_models(weights, device, yolo=yolo, pose=pose, tracknet=tracknet, detector=detector, reid=reid)
         prep = NetPrep(models.device)                       # TrackNet input + cut-detector thumbnail, as live does
         # ------------------------------------------------------------ 2. background for TrackNet
         step = max(1, (f1 - f0) // 300)
@@ -267,7 +277,8 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
         # ------------------------------------------------------------ 3. players + shuttle, one pass
         tracker = SlotTracker(players, court, reacquire_after=reacquire_frames(fps), fps=fps,
                               appearance=getattr(models, "appearance", None),
-                              local_detector=getattr(models.detector, "detect_local", None) if local_search else None)
+                              local_detector=getattr(models.detector, "detect_local", None) if local_search else None,
+                              perspective_height=perspective_height)
         scene0 = 0                                          # detection rhythm restarts at every cut
         stream = ShuttleStream(models.tracknet, wh, bg, stride=stride, exact_tail=True, all_blobs=True)
         raw, cuts, cutter = [], [], CutDetector()
@@ -425,7 +436,7 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
 def analyze_stream(source, out=None, *, jsonl=None, challenges=None, highlights=None, players=2, names=None, court=None,
                    calib_s=3.0,
                    latency_s=1.3, player_stride=None, detect_fps=None, max_frames=None, weights=None, device=None,
-                   detector=None, on_update=None, log=_log, local_search=True, yolo=None):
+                   detector=None, on_update=None, log=_log, local_search=True, yolo=None, pose=None, perspective_height=False, reid=None):
     """Run the live engine over a file or stream URL (rtsp://, rtmp://, http://, device index).
 
     out: annotated video (drawn `latency` behind, as a live overlay would be). jsonl: one update per
@@ -459,7 +470,8 @@ def analyze_stream(source, out=None, *, jsonl=None, challenges=None, highlights=
     fps = fps / step                       # 50/60 fps sources are analysed at 25/30 fps
 
     live = LiveAnalyzer(wh, fps, court, players, names, latency_s=latency_s, player_stride=player_stride, detect_fps=detect_fps,
-                        models=load_models(weights, device, detector=detector, yolo=yolo), local_search=local_search)
+                        models=load_models(weights, device, detector=detector, yolo=yolo, pose=pose, reid=reid), local_search=local_search,
+                        perspective_height=perspective_height)
     live.seed_background(calib)
     del calib
     hud = LiveRenderer(live) if out else None

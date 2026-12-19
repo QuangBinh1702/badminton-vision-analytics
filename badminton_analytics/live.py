@@ -145,7 +145,7 @@ class LiveAnalyzer:
 
     def __init__(self, frame_size, fps, court, players=2, names=None, *, latency_s=1.3, history_s=10.0,
                  player_stride=None, detect_fps=None, background=None, models: Models | None = None, weights=None, device=None,
-                 detector=None, shuttle_stride=SEQ_LEN, exact_tail=False, local_search=True):
+                 detector=None, shuttle_stride=SEQ_LEN, exact_tail=False, local_search=True, perspective_height=False):
         self.wh = (int(frame_size[0]), int(frame_size[1]))
         self.fps = float(fps)
         self.court = Court.coerce(court)
@@ -179,7 +179,8 @@ class LiveAnalyzer:
         self.tracker = SlotTracker(self.n_players, self.court, keep_records=False,
                                    reacquire_after=reacquire_frames(self.fps), fps=self.fps,
                                    appearance=getattr(self.models, "appearance", None),
-                                   local_detector=getattr(self.models.detector, "detect_local", None) if local_search else None)
+                                   local_detector=getattr(self.models.detector, "detect_local", None) if local_search else None,
+                                   perspective_height=perspective_height)
         self.stream = ShuttleStream(self.models.tracknet, self.wh, background, stride=shuttle_stride,
                                     exact_tail=exact_tail, all_blobs=True)
         self._bg = None if background is not None else RollingBackground(self.fps, device=self.models.device)

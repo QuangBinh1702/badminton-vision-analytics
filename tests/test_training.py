@@ -5,8 +5,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from training.dataset import SPLITS, difficulties, label_text, pack, save_review, write_json
-from training.pose_dataset import pack_pose, pose_draft_path, pose_label_text, save_pose_review
+from training.dataset import SPLITS, difficulties, label_text, pack, pack_coco, save_review, write_json
+from training.pose_dataset import pack_coco_pose, pack_pose, pose_draft_path, pose_label_text, save_pose_review
 
 
 def sample(root, name, split, color):
@@ -67,13 +67,20 @@ def test_model_option(cmd, func, monkeypatch):
     from badminton_analytics import cli, pipeline
     received = {}
     monkeypatch.setattr(pipeline, func, lambda *args, **kwargs: received.update(kwargs))
-    cli.main([cmd, "video.mp4", "--yolo", "custom.pt"])
-    assert received["yolo"] == "custom.pt"
+    cli.main([cmd, "video.mp4", "--yolo", "custom.onnx", "--pose", "rtmpose.onnx"])
+    assert received["yolo"] == "custom.onnx"
+    assert received["pose"] == "rtmpose.onnx"
 
 
 def test_notebook_syntax():
     from pathlib import Path
-    for nb_name in ("training/train_colab.ipynb", "training/train_pose_colab.ipynb"):
+    nbs = (
+        "training/train_colab.ipynb",
+        "training/train_pose_colab.ipynb",
+        "training/train_yolox_colab.ipynb",
+        "training/train_rtmpose_colab.ipynb",
+    )
+    for nb_name in nbs:
         notebook = Path(__file__).parents[1] / nb_name
         for cell in json.loads(notebook.read_text(encoding="utf8"))["cells"]:
             code = "".join(cell["source"])
@@ -107,3 +114,34 @@ def test_pose_label_and_pack(tmp_path):
 
     with pytest.raises(ValueError, match="visibility"):
         pose_label_text([{"box": [0.1, 0.2, 0.5, 0.8], "keypoints": [[0.2, 0.3, 9]] * 17}])
+
+
+def test_pack_coco_detection_and_pose(tmp_path):
+    det_root = tmp_path / "det"
+    pose_root = tmp_path / "pose"
+    det_root.mkdir()
+    pose_root.mkdir()
+    for split, color in zip(SPLITS, ["red", "green", "blue"]):
+        d1 = sample(det_root, split, split, color)
+        save_review(d1, [[0.1, 0.2, 0.6, 0.7]])
+
+        d2 = sample(pose_root, split, split, color)
+        p_draft = pose_draft_path(d2.with_suffix(".jpg"))
+        kpts = [[0.2 + 0.01 * k, 0.3 + 0.01 * k, 2 if k < 15 else 1] for k in range(16)] + [[0.0, 0.0, 0]]
+        items = [{"box": [0.1, 0.2, 0.6, 0.7], "keypoints": kpts}]
+        write_json(p_draft, {"seconds": 1.0, "flags": [], "items": items})
+        save_pose_review(p_draft, items)
+
+    assert dict(pack_coco(det_root)) == {"train": 1, "val": 1, "test": 1}
+    with zipfile.ZipFile(det_root / "badminton_coco.zip") as archive:
+        tr = json.loads(archive.read("annotations/instances_train2017.json").decode("utf-8"))
+        assert tr["categories"][0]["id"] == 1
+        assert tr["annotations"][0]["bbox"] == pytest.approx([6.4, 12.8, 32.0, 32.0])
+
+    assert dict(pack_coco_pose(pose_root)) == {"train": 1, "val": 1, "test": 1}
+    with zipfile.ZipFile(pose_root / "badminton_pose_coco.zip") as archive:
+        tr = json.loads(archive.read("annotations/person_keypoints_train2017.json").decode("utf-8"))
+        ann = tr["annotations"][0]
+        assert ann["num_keypoints"] == 16 and len(ann["keypoints"]) == 51
+        assert ann["keypoints"][-3:] == [0.0, 0.0, 0]
+

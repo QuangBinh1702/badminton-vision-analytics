@@ -684,6 +684,211 @@ def test_pose_far_roi_crop_merges_far_players_when_main_pass_misses_them():
     assert all(r is not None for r in out)
 
 
+def test_yolox_and_rtmpose_decoding_and_deferred_pose(monkeypatch):
+    """Verify YOLOX stride decoding, RTMPose SimCC affine unprojection, deferred pose, and far_on_miss_only."""
+    from types import SimpleNamespace
+    from badminton_analytics.court import Court
+    from badminton_analytics.players import SlotTracker, court_roi
+    from badminton_analytics.yolox_pose import YoloxDetector
+
+    pose_calls = []
+    det_calls = []
+
+    class FakeYoloxSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="images", shape=[1, 3, 640, 640])]
+
+        def run(self, _out, feed):
+            det_calls.append(feed["images"].shape)
+            raw = np.zeros((1, 8400, 6), dtype=np.float32)
+            # Full 1280x720 scaled by 0.5 -> 640x360: x_img = 16*ax, y_img = 16*ay
+            for ax, ay, bw, bh, oc, cc in (
+                (40, 15, 30.0, 60.0, 0.9, 0.9),    # far on-court player (~640, foot ~300)
+                (40, 32, 40.0, 80.0, 0.9, 0.95),   # near on-court player (~640, foot ~592)
+                (5, 25, 30.0, 70.0, 0.85, 0.9),    # off-court spectator (x=80, far outside court)
+            ):
+                idx = ay * 80 + ax
+                raw[0, idx, :4] = [0.0, 0.0, np.log(bw / 8.0), np.log(bh / 8.0)]
+                raw[0, idx, 4], raw[0, idx, 5] = oc, cc
+            return [raw]
+
+    class FakeRtmposeSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="input", shape=["batch", 3, 256, 192])]
+
+        def run(self, _out, feed):
+            n = feed["input"].shape[0]
+            pose_calls.append(n)
+            sx = np.zeros((n, 17, 384), dtype=np.float32)
+            sy = np.zeros((n, 17, 512), dtype=np.float32)
+            sx[:, :, 192] = 0.85     # center x = 96 in 192px crop
+            sy[:, :, 400] = 0.82     # lower half y = 200 in 256px crop
+            return [sx, sy]
+
+    def fake_session(path, **_kw):
+        return FakeRtmposeSession() if "rtmpose" in path else FakeYoloxSession()
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", fake_session)
+
+    det = YoloxDetector("yolox_s.onnx", pose="rtmpose_s.onnx")
+    assert det.is_pose is True and det.defer_pose is True and det.far_on_miss_only is True
+
+    # Test full-frame RTMPose crop unprojection directly
+    dummy_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    kpts = det.pose(dummy_frame, np.array([[500.0, 400.0, 600.0, 600.0]]))
+    assert kpts.shape == (1, 17, 3)
+    assert abs(kpts[0, 15, 0] - 550.0) < 1.5
+    assert abs(kpts[0, 15, 2] - 0.82) < 1e-3
+
+    # With both far and near players inside court, far_on_miss_only skips detect_far (det_calls == 1)
+    # and deferred RTMPose only runs on the 2 on-court players, skipping the off-court spectator!
+    pose_calls.clear()
+    det_calls.clear()
+    court = Court([(450, 180), (830, 180), (960, 680), (320, 680)])
+    t = SlotTracker(2, court, fps=60, local_detector=det.detect_pose_local)
+    out = t.detect(dummy_frame, det)
+    assert len(det_calls) == 1
+    assert pose_calls == [2]
+    assert all(r is not None for r in out)
+
+
+def test_load_models_prefers_yolox_without_ultralytics(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from badminton_analytics.models import load_models
+
+    for name in ("TrackNet_best.pt", "yolox_s.onnx", "rtmpose_s.onnx"):
+        (tmp_path / name).write_bytes(b"stub")
+
+    class FakeSession:
+        def __init__(self, path):
+            self.path = path
+
+        def get_inputs(self):
+            shape = [1, 3, 256, 192] if "rtmpose" in self.path else [1, 3, 640, 640]
+            return [SimpleNamespace(name="x", shape=shape)]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", lambda p, **_kw: FakeSession(p))
+    monkeypatch.setattr("badminton_analytics.models.load_tracknet", lambda path, dev: object())
+    monkeypatch.setitem(sys.modules, "ultralytics", None)
+
+    m = load_models(str(tmp_path), device="cpu", download=False)
+    assert m.detector.is_pose is True
+
+    m_nopose = load_models(str(tmp_path), device="cpu", download=False, pose="none")
+    assert m_nopose.detector.is_pose is False
+
+
+def test_shallow_far_roi_headroom_and_minor_ankle_cutoff_recovery():
+    """Verify far_roi keeps headroom on flat perspective courts and recovers 10-20% ankle occlusion."""
+    from badminton_analytics.players import SlotTracker, far_roi
+
+    flat_court = Court.coerce([[735, 612], [1110, 620], [1712, 997], [161, 988]])
+    fx0, fy0, fx1, fy1 = far_roi(flat_court, (1080, 1920, 3))
+    # Far player head around y=515 must sit well inside far_roi top edge
+    assert fy0 <= 500 and fx0 < 735 and fx1 > 1110 and fy1 > 690
+
+    t = SlotTracker(4, flat_court, fps=60)
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    img = lambda x, y: flat_court.to_image([[x, y]])[0]
+
+    def mk(x, y, h, w=20):
+        px, py = img(x, y)
+        return [px - w, py - h, px + w, py]
+
+    p1 = mk(2.8, 10.9, 270, 45)
+    p2 = mk(4.5, 9.2, 180, 55)
+    p3 = mk(2.0, 4.1, 105, 22)
+    p4_full = mk(4.55, 2.9, 96, 20)
+    for _ in range(4):
+        out = t.update(frame, np.array([p1, p2, p3, p4_full]), np.ones(4))
+    slot_p4 = 2 if abs(out[2][1][0] - 4.55) < abs(out[3][1][0] - 4.55) else 3
+
+    # P2 stands directly in front of P4's ankles, cutting 15% of P4's bottom (~15 px -> -3.5 m raw).
+    p4_cut = [p4_full[0], p4_full[1], p4_full[2], p4_full[3] - 15]
+    p2_cover = [p4_full[0] - 40, p4_cut[3] - 25, p4_full[2] + 40, p4_full[3] + 100]
+    out2 = t.update(frame, np.array([p1, p2_cover, p3, p4_cut]), np.ones(4))
+    assert out2[slot_p4] is not None
+    assert 2.3 < out2[slot_p4][1][1] < 3.6
 
 
 
+
+
+
+
+
+
+def _doubles_tracker():
+    court = Court.coerce(CORNERS_IMG)
+    frame = np.full((1080, 1920, 3), (20, 50, 210), np.uint8)
+    t = SlotTracker(4, court, fps=30)
+    pts = court.to_image([[1.5, 11], [4.5, 11], [1.5, 2], [4.5, 2]])
+    boxes = np.array([[x - 25, y - 160, x + 25, y] for x, y in pts])
+    for _ in range(5):
+        t.update(frame, boxes, np.ones(4))
+    return t, court, boxes
+
+
+def test_same_stranger_tells_neighbours_apart_in_the_picture():
+    from badminton_analytics.players import _same_stranger
+    a = np.array([825.0, 367, 869, 483])
+    b = np.array([869.0, 386, 912, 484])             # touching neighbour, same floor line (metres: 0.6 apart)
+    assert not _same_stranger(a, b)
+    assert _same_stranger(a, a + np.array([3.0, 1, 3, 1]))       # the same person a detection later
+
+
+def test_far_baseline_tolerance_only_for_boxes_continuing_a_far_slot():
+    t, court, boxes = _doubles_tracker()
+    base_y = court.to_image([[4.5, 0.0]])[0][1]
+    near_baseline = np.array([boxes[3][0], boxes[3][1], boxes[3][2], base_y - 20])   # same head, legs hidden
+    stranger = near_baseline + np.array([500.0, 0, 500, 0])
+    for box, snapped in ((near_baseline, True), (stranger, False)):
+        feet = np.array([[(box[0] + box[2]) / 2, box[3]]])
+        raw = court.to_court(feet)
+        assert raw[0, 1] < -0.5                               # 20 px above the line: outside the lines
+        out = t._snap_far(raw, box[None])
+        assert (out[0, 1] == 0.0) == snapped
+
+
+def test_continuing_slot_check_ignores_slots_of_the_other_side():
+    t, court, boxes = _doubles_tracker()
+    near_box = boxes[0] + np.array([30.0, 0, 30, 0])
+    assert t._continues_a_slot(near_box)                       # it continues the near player ...
+    assert not t._continues_a_slot(near_box, slots=range(2, 4))   # ... and not a far one
+
+
+def _doubles_tracker_persp(on):
+    court = Court.coerce(CORNERS_IMG)
+    frame = np.full((1080, 1920, 3), (20, 50, 210), np.uint8)
+    t = SlotTracker(4, court, fps=30, perspective_height=on)
+    pts = court.to_image([[1.5, 11], [4.5, 11], [1.5, 2], [4.5, 2]])
+    boxes = np.array([[x - 25, y - 160, x + 25, y] for x, y in pts])
+    for _ in range(5):
+        t.update(frame, boxes, np.ones(4))
+    return t, court, boxes
+
+
+def test_perspective_height_scales_reference_with_depth_and_is_off_by_default():
+    t, court, _ = _doubles_tracker_persp(True)
+    far, near = np.array([3.0, 1.0]), np.array([3.0, 5.0])
+    assert t._px_per_m(near) > t._px_per_m(far)
+    s = 3
+    # a height measured where the slot was seen follows him in depth, in proportion to the pixel scale
+    here = t.ref_xy[s]
+    k = t._px_per_m(far) / t._px_per_m(here)
+    assert t._ref_at(s, far) == pytest.approx(t.ref_bh[s] * k, rel=1e-6)
+    # default: a fixed number of pixels, exactly as before
+    t0, _, _ = _doubles_tracker_persp(False)
+    assert t0._ref_at(s, far) == pytest.approx(t0.ref_bh[s])
+    assert t0._floor_y(100.0, 160.0, 960.0, t0.pos[s]) == pytest.approx(260.0)
+
+
+def test_floor_below_a_head_is_consistent_with_the_height_there():
+    t, court, _ = _doubles_tracker_persp(True)
+    s = 3
+    cx, top = 960.0, 500.0
+    foot = t._floor_y(top, t.ref_bh[s], cx, t.ref_xy[s])
+    xy = court.to_court([[cx, foot]])[0]
+    # fixed point: the height used equals the reference rescaled to the floor point found
+    assert foot - top == pytest.approx(t.ref_bh[s] * t._scale_between(t.ref_xy[s], xy), rel=2e-2)

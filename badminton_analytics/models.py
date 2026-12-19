@@ -40,6 +40,11 @@ OPTIONAL_WEIGHTS = {
         "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n-pose.pt",
         "869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0",
     ),
+    # Megvii YOLOX-s ONNX (Apache-2.0): commercial-safe person detector for ONNXRuntime.
+    "yolox_s.onnx": (
+        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx",
+        "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
+    ),
 }
 
 
@@ -152,11 +157,36 @@ class Models:
 _tracknets = {}
 
 
+def _default_detector(weights_dir_path: str, yolo=None, pose=None, *, device=None, imgsz: int = 960):
+    """Build ONNXRuntime YOLOX (+ optional RTMPose) or fallback Ultralytics YOLO detector."""
+    if pose is not None and str(pose).strip().lower() in ("none", "off", "false", ""):
+        pose_path = None
+    elif pose is not None:
+        pose_path = pose
+    else:
+        rtm = os.path.join(weights_dir_path, "rtmpose_s.onnx")
+        pose_path = rtm if os.path.exists(rtm) else None
+
+    if yolo is not None:
+        det_path = yolo
+    else:
+        candidates = ("yolox_s.onnx", "yolo11n-pose.pt", "yolo11n.pt")
+        det_path = next((os.path.join(weights_dir_path, n) for n in candidates
+                         if os.path.exists(os.path.join(weights_dir_path, n))),
+                        os.path.join(weights_dir_path, "yolo11n.pt"))
+
+    if str(det_path).lower().endswith(".onnx"):
+        from .yolox_pose import YoloxDetector
+        return YoloxDetector(det_path, device=device, pose=pose_path)
+    return YoloDetector(det_path, device=device, imgsz=imgsz)
+
+
 def load_models(weights=None, device=None, *, yolo=None, tracknet=None, detector=None, imgsz=960,
-                download=True) -> Models:
-    """weights: directory holding yolo11n.pt and TrackNet_best.pt (see module docstring).
-    yolo / tracknet: explicit file paths. detector: your own person detector instead of YOLO.
-    TrackNet is loaded once per (file, device) and shared; each call gets its own YOLO instance,
+                download=True, pose=None, reid=None) -> Models:
+    """weights: directory holding model weights (see module docstring).
+    yolo / pose / tracknet / reid: explicit file paths (reid: person re-identification network, e.g. one
+    fine-tuned with training/reid_finetune.py). detector: your own person detector instead of default.
+    TrackNet is loaded once per (file, device) and shared; each call gets its own detector instance,
     so every stream can run in its own thread."""
     device = pick_device(device)
     d = weights_dir(weights)
@@ -167,9 +197,7 @@ def load_models(weights=None, device=None, *, yolo=None, tracknet=None, detector
     if key not in _tracknets:
         _tracknets[key] = load_tracknet(tracknet, device)
     if detector is None:
-        pose_pt = os.path.join(d, "yolo11n-pose.pt")
-        default_yolo = pose_pt if os.path.exists(pose_pt) else os.path.join(d, "yolo11n.pt")
-        detector = YoloDetector(yolo or default_yolo, device=device, imgsz=imgsz)
+        detector = _default_detector(d, yolo=yolo, pose=pose, device=device, imgsz=imgsz)
     # one per call, like the detector: an OpenCV network is not shared between threads
     return Models(detector=detector, tracknet=_tracknets[key], device=device,
-                  appearance=Appearance(os.path.join(d, "yolo26n-reid.onnx"), device))
+                  appearance=Appearance(reid or os.path.join(d, "yolo26n-reid.onnx"), device))

@@ -121,3 +121,56 @@ $py = 'D:\venvs\badminton\Scripts\python.exe'
 & $py -m badminton_analytics.cli analyze "D:\VID20261203194049.mp4" --players 4 --duration 20 --no-highlights --no-challenges --yolo weights/pose_v1.pt --out badminton_data/pose_v1_test.mp4
 ```
 
+## 7. Hướng thương mại Apache-2.0: YOLOX-s + RTMPose-s (ONNX)
+
+Khi đặt `weights/yolox_s.onnx` (và tùy chọn `weights/rtmpose_s.onnx`) trong thư mục `weights/`, ứng dụng mặc định dùng ONNXRuntime (Apache-2.0) mà không cần nạp thư viện AGPL `ultralytics`:
+
+```powershell
+# Chạy bằng bộ mặc định YOLOX-s + RTMPose-s
+& $py -m badminton_analytics.cli analyze "D:\VID20261203194049.mp4" --players 4 --duration 20 --out badminton_data/yolox_rtmpose.mp4
+
+# Tắt RTMPose (chỉ dùng bbox YOLOX-s) hoặc chỉ định model fine-tune riêng:
+& $py -m badminton_analytics.cli analyze "D:\VID20261203194049.mp4" --players 4 --pose none
+& $py -m badminton_analytics.cli analyze "D:\VID20261203194049.mp4" --players 4 --yolo weights/yolox_s_v1.onnx --pose weights/rtmpose_s_v1.onnx
+```
+
+### Đóng gói COCO & Train lại YOLOX-s / RTMPose-s trên Colab
+
+Tận dụng lại chính bộ 500 ảnh đã duyệt (và bộ pose đã duyệt) mà không cần sửa lại định dạng:
+
+```powershell
+Set-Location D:\Code\badminton-vision-analytics
+$py = 'D:\venvs\badminton\Scripts\python.exe'
+
+# 1. Xuất bộ bbox COCO cho YOLOX-s -> badminton_data/training/badminton_coco.zip
+& $py -m training.dataset pack-coco
+
+# 2. (Khi đã duyệt thêm pose ở val/test) Xuất bộ pose COCO cho RTMPose-s -> badminton_data/training/badminton_pose_coco.zip
+& $py -m training.pose_dataset pack-coco
+```
+
+1. Upload `badminton_coco.zip` (hoặc `badminton_pose_coco.zip`) lên **My Drive/Badminton**.
+2. Dùng [train_yolox_colab.ipynb](train_yolox_colab.ipynb) để fine-tune YOLOX-s và [train_rtmpose_colab.ipynb](train_rtmpose_colab.ipynb) để fine-tune RTMPose-s.
+3. Tải file `.onnx` về thư mục `weights/` và truyền qua `--yolo` / `--pose`.
+
+
+
+### Fine-tune ReID tự giám sát (không gán nhãn danh tính)
+
+Mạng ReID gốc (`yolo26n-reid.onnx`) không tách được người nữ ở xa khỏi người nam áo xám. Thay vì gán nhãn, tool cắt
+*tracklet* từ chính video của bạn: box nối tiếp không mơ hồ = cùng người; hai tracklet cùng lúc ở hai chỗ khác nhau =
+hai người khác nhau (chi tiết: `badminton_analytics/reid_harvest.py`).
+
+```powershell
+# 1. Cắt crop từ mỗi video (CPU, ~15 phút / video 7 phút; --exclude để chừa các đoạn đã gán nhãn dùng đánh giá)
+& $py tools/harvest_reid.py "D:\VID20261205195615.mp4" --court eval/courts/vid195615.json --name vid195615 --out badminton_data/reid --stride 12 --exclude 90-120
+# 2. Crop gán tay để theo dõi chất lượng (không dùng để train) + số liệu của mạng gốc
+& $py tools/eval_reid.py --clip eval/identity/vid195615_90-120s.json eval/courts/vid195615.json
+# 3. Đóng gói cho Colab, upload badminton_data/reid_kit.zip lên My Drive/Badminton
+& $py tools/pack_reid_kit.py
+```
+
+4. Mở [train_reid_colab.ipynb](train_reid_colab.ipynb), chạy hết các ô (1500 bước, vài phút trên T4; CPU cũng chạy được, ~1 giây/bước). Kết quả `reid_ft.onnx` có
+   **cùng đồ thị ONNX** với mạng gốc, chỉ khác trọng số.
+5. Đánh giá: `python tools/eval_reid.py --clip ... --onnx weights/yolo26n-reid.onnx reid_ft.onnx`, rồi chạy tracker với
+   `python tools/track_clip.py ... --reid reid_ft.onnx --labels ...` và so sánh với số liệu trong `eval/identity/README.md`.

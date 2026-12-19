@@ -73,12 +73,9 @@ def save_review(draft, boxes, skip=False):
     })
 
 
-def pack(root, output=None):
+def _collect_approved(root):
     from PIL import Image
 
-    output = output or root / "badminton.zip"
-    if output.suffix.lower() != ".zip":
-        raise ValueError("Output must be a .zip file")
     accepted = []
     images, sources = set(), {}
     positives, counts = Counter(), Counter()
@@ -99,22 +96,70 @@ def pack(root, output=None):
         images.add(sha)
         with Image.open(jpg) as im:
             im.verify()
+        with Image.open(jpg) as im:
+            w, h = im.size
         labels = label_text(item["boxes"])
         counts[split] += 1
         positives[split] += bool(labels)
-        accepted.append((split, jpg, labels))
+        accepted.append((split, jpg, w, h, item["boxes"], labels))
     missing = [s for s in SPLITS if not positives[s]]
     if missing:
         raise ValueError(f"Review at least one image containing people in each missing split: {missing}")
+    return accepted, counts
+
+
+def pack(root, output=None):
+    output = output or root / "badminton.zip"
+    if output.suffix.lower() != ".zip":
+        raise ValueError("Output must be a .zip file")
+    accepted, counts = _collect_approved(root)
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_suffix(".zip.part")
     with zipfile.ZipFile(tmp, "w") as archive:
         archive.writestr("data.yaml", "train: images/train\nval: images/val\ntest: images/test\nnames: [person]\n")
-        for split, jpg, labels in accepted:
+        for split, jpg, _w, _h, _boxes, labels in accepted:
             # No local paths, video names, original frames outside the selection or review history.
             name = f"{jpg.parent.name}_{jpg.stem}"
             archive.write(jpg, f"images/{split}/{name}.jpg")
             archive.writestr(f"labels/{split}/{name}.txt", labels)
+    tmp.replace(output)
+    print(f"{output} {dict(counts)} sha256={digest(output)}")
+    return counts
+
+
+def pack_coco(root, output=None):
+    """Export approved bounding-box reviews to COCO JSON zip (train2017/val2017/test2017) for YOLOX."""
+    output = output or root / "badminton_coco.zip"
+    if output.suffix.lower() != ".zip":
+        raise ValueError("Output must be a .zip file")
+    accepted, counts = _collect_approved(root)
+    coco = {
+        s: {"images": [], "annotations": [], "categories": [{"id": 1, "name": "person", "supercategory": "person"}]}
+        for s in SPLITS
+    }
+    ann_id = 1
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_suffix(".zip.part")
+    with zipfile.ZipFile(tmp, "w") as archive:
+        for img_id, (split, jpg, w, h, boxes, _labels) in enumerate(accepted, 1):
+            name = f"{jpg.parent.name}_{jpg.stem}.jpg"
+            archive.write(jpg, f"{split}2017/{name}")
+            coco[split]["images"].append({"id": img_id, "file_name": name, "width": w, "height": h})
+            for x1, y1, x2, y2 in boxes:
+                bx, by = round(float(x1) * w, 2), round(float(y1) * h, 2)
+                bw, bh = round(float(x2 - x1) * w, 2), round(float(y2 - y1) * h, 2)
+                coco[split]["annotations"].append({
+                    "id": ann_id,
+                    "image_id": img_id,
+                    "category_id": 1,
+                    "bbox": [bx, by, bw, bh],
+                    "area": round(bw * bh, 2),
+                    "iscrowd": 0,
+                    "segmentation": [],
+                })
+                ann_id += 1
+        for split in SPLITS:
+            archive.writestr(f"annotations/instances_{split}2017.json", json.dumps(coco[split]))
     tmp.replace(output)
     print(f"{output} {dict(counts)} sha256={digest(output)}")
     return counts
@@ -221,9 +266,11 @@ def main():
     commands.add_parser("status")
     export = commands.add_parser("pack")
     export.add_argument("--output", type=Path)
+    coco = commands.add_parser("pack-coco")
+    coco.add_argument("--output", type=Path)
     args = vars(parser.parse_args())
     command = args.pop("command")
-    {"collect": collect, "status": status, "pack": pack}[command](**args)
+    {"collect": collect, "status": status, "pack": pack, "pack-coco": pack_coco}[command](**args)
 
 
 if __name__ == "__main__":

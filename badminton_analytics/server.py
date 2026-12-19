@@ -350,7 +350,8 @@ class Session:
 
         # court: given, or calibrate (a file is sampled across its length, a stream on its first seconds)
         self._set_status("calibrating")
-        models = load_models(self.cfg["weights"], self.cfg["device"], yolo=self.cfg.get("yolo"))     # its person detector also helps find the court
+        models = load_models(self.cfg["weights"], self.cfg["device"], yolo=self.cfg.get("yolo"),
+                             pose=self.cfg.get("pose"))     # its person detector also helps find the court
         court, score, calib = Court.coerce(req.court), None, []
         if court is None:
             try:
@@ -471,7 +472,7 @@ class Session:
 
 
 def create_app(samples=None, weights=None, device=None, uploads=None, allow_local_paths=False, max_sessions=2,
-               data="badminton_data", yolo=None):
+               data="badminton_data", yolo=None, pose=None):
     """samples: directory of demo videos offered on the page. uploads: where uploaded files go
     (default: a temp dir). allow_local_paths: let API callers open any file path on this machine.
     data: directory where challenge evidence is kept (the library shown on the page)."""
@@ -489,7 +490,7 @@ def create_app(samples=None, weights=None, device=None, uploads=None, allow_loca
     app = FastAPI(title="Badminton Analytics", version=__version__, lifespan=lifespan)
     library = os.path.join(os.path.abspath(data), "challenges")
     os.makedirs(library, exist_ok=True)
-    cfg = dict(weights=weights, device=pick_device(device), library=library, yolo=yolo,
+    cfg = dict(weights=weights, device=pick_device(device), library=library, yolo=yolo, pose=pose,
                slots=threading.Semaphore(max_sessions), waiting=[])
     samples = os.path.abspath(samples) if samples else None
     uploads = os.path.abspath(uploads) if uploads else tempfile.mkdtemp(prefix="badminton_uploads_")
@@ -505,8 +506,21 @@ def create_app(samples=None, weights=None, device=None, uploads=None, allow_loca
         with locks_guard:
             if "fn" not in calib_det:
                 from .models import YoloDetector, weights_dir
-                path = os.path.join(weights_dir(weights), "yolo11n.pt")
-                det, lock = (YoloDetector(path, device=cfg["device"]) if os.path.exists(path) else None), threading.Lock()
+                wdir = weights_dir(weights)
+                det_path = yolo or next(
+                    (os.path.join(wdir, n) for n in ("yolox_s.onnx", "yolo11n.pt")
+                     if os.path.exists(os.path.join(wdir, n))),
+                    None,
+                )
+                if det_path and os.path.exists(det_path):
+                    if str(det_path).lower().endswith(".onnx"):
+                        from .yolox_pose import YoloxDetector
+                        det = YoloxDetector(det_path, device=cfg["device"])
+                    else:
+                        det = YoloDetector(det_path, device=cfg["device"])
+                else:
+                    det = None
+                lock = threading.Lock()
 
                 def fn(frame):
                     with lock:
