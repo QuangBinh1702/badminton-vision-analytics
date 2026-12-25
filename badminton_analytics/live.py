@@ -380,7 +380,7 @@ class LiveAnalyzer:
         a = max(0, c0 - self._context) if self._final is not None else 0
         self.cuts = [c for c in self.cuts if c > base - 1]
         local = [c - base - a for c in self.cuts]           # scene starts inside the part being redone
-        pl = finalize_tracks(self._records[a:n], self.fps, self._max_gap_s, breaks=local, hold=self.player_stride - 1)
+        pl = finalize_tracks(self._records[a:n], self.fps, self._max_gap_s, breaks=local, hold=self.player_stride - 1, court=self.court)
         sh, _ = clean_trajectory(court_shuttle(self._raw[a:], pl, self._diag, self.fps, local), self._diag,
                                  max_gap=gap_frames(self.fps), breaks=local)
         score = hit_scores(sh, self.fps, self.wh[1], breaks=local)

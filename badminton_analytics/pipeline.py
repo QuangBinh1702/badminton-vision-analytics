@@ -19,7 +19,7 @@ import numpy as np
 
 from .challenge import ChallengeRecorder, LandingDetector, describe, sequence_events, write_challenges
 from .court import SCENE_SPANS, CameraFollower, Court, scene_court, scene_frames
-from .court_auto import find_court, paint_masks
+from .court_auto import find_court, paint_masks, verify
 from .events import SHOT_LABELS, HitSequencer, hit_candidates, hit_scores
 from .highlights import (PRE_S, POST_S, HighlightRecorder, highlight_frames, pick_highlights, public_awards,
                          rally_highlights, render_highlight, shot_score, summary_card)
@@ -30,7 +30,7 @@ from .render import HUD, Overlay
 from .shuttle import CutDetector, NetPrep, ShuttleStream, clean_trajectory, court_shuttle, gap_frames, median_background
 
 SCHEMA_VERSION = 4
-TRACKER_CACHE_VERSION = 2
+TRACKER_CACHE_VERSION = 4
 
 
 def _log(msg):
@@ -140,6 +140,22 @@ def replay_window(cap, f0, hit, tracks, sh_xy, fps, cuts=()):
     return frames, states, hit["frame"] - a
 
 
+MIN_MANUAL_SUPPORT = 0.6    # measured on 5 club videos: right corners 0.77-0.97, another video's corners at most 0.45
+
+
+def check_manual_court(court, frames, log=_log):
+    """Warn when corners given by hand do not lie on the painted lines - typically the court file of
+    another video, which ruins player tracking without any error. -> support 0..1, None if not measurable."""
+    if not frames:
+        return None
+    _, support = verify(court, frames)
+    if support < MIN_MANUAL_SUPPORT:
+        log(f"WARNING: the court corners given do not match the lines in this video (match {support:.2f}, normally "
+            f"above {MIN_MANUAL_SUPPORT}) - is it the court of another video? Players will be lost or mixed up. "
+            "Check *_court_check.jpg, or leave out --court to detect the court automatically")
+    return support
+
+
 def _follow(tracker, court, moves, moved, at):
     """The camera was moved (no cut): from frame `at` on the court is `moved` - as LiveAnalyzer._use_court."""
     court.add_scene(at, moved)
@@ -222,6 +238,7 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
             log("WARNING: the court found may be wrong – check *_court_check.jpg and pass court corners if it is")
     else:
         log("court: manual corners")
+        check_manual_court(court, sample_frames(cap, f0, f1, count=9, seek=True), log)
     cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
     ok, first = cap.read()
     # OpenCV's imwrite can garble Vietnamese filenames on Windows.
@@ -338,7 +355,7 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
     # ---------------------------------------------------------------- 4. events
     if cuts:
         log(f"scene cuts at frames {cuts}: each part is treated as its own rally")
-    tracks = finalize_tracks(records, fps, breaks=cuts, hold=pstride - 1)
+    tracks = finalize_tracks(records, fps, breaks=cuts, hold=pstride - 1, court=court)
     names = default_names(names, players)
     score = hit_scores(sh_xy, fps, wh[1], breaks=cuts)
     seq, lands = HitSequencer(players, fps, frame_h=wh[1]), LandingDetector(court, players, names, fps, wh)

@@ -116,3 +116,81 @@ the far player).  Meanwhile the evidence was overwhelming (each box 0.80-0.88 si
 
 Result with `weights/reid_ft.onnx` (correct %, 239 points): default 78.7 -> 91.2, `--perspective-height` 90.0 -> 92.5
 (wrong 5.0 -> 1.7).  Only one labelled event drives most of it: confirm on more clips before trusting the size of the gain.
+
+## Robust evaluation and later improvements (Dec 2026)
+
+Single runs are misleading: the detector runs every 6th frame at 60 fps, and shifting the first detection by a few
+frames moves a clip by several points (one run per configuration over-states differences and gains; the 91-92 % above
+are single runs).  `tools/sweep_identity.py` scores each clip from 6 start offsets, with a 30 s warm-up before the first
+label (not possible for clip A, which starts at 0 s), and reports per-clip mean / worst:
+
+```
+python tools/sweep_identity.py \
+    --clip eval/identity/vid194049_0-20s.json eval/courts/vid194049.json D:/VID20261203194049.mp4 \
+    --clip eval/identity/vid195615_90-120s.json eval/courts/vid195615.json D:/VID20261205195615.mp4 \
+    --clip eval/identity/vid201259_150-180s.json eval/courts/vid201259.json D:/VID20261203201259.mp4 \
+    --reid weights/reid_ft.onnx --detector weights/yolox_s_badminton_v1.onnx --pose weights/rtmpose_s.onnx \
+    --offsets 0 1 2 3 4 5 --warm 30 --workers 3 --cache "runs/det_{name}.pkl" [--set NAME=VALUE ...]
+```
+
+`--set` takes numbers only: `NAME=V` sets a `SlotTracker` constant, `Appearance.NAME=V` an `Appearance` one,
+`Detector.NAME=V` a `YoloxDetector` one.  Detector outputs are cached per clip (first run is slow, ~25 min; later ~10).
+
+Mean correct %, 3 clips x 6 offsets (`reid_ft.onnx`), **raw tracker output** (gaps not filled; for what a viewer sees use the
+"shown" figures in the next section). Each change was kept only if it helped:
+
+| change | A | B | C | all | mean of worst offset |
+|---|---|---|---|---|---|
+| state of 19 Dec | 85.7 | 92.7 | 97.3 | 91.9 | 89.1 |
+| `Appearance.CROP_W = 0.5` (looks from the middle half of the box width) | 85.3 | 94.4 | 98.6 | 92.8 | 90.8 |
+| `SlotTracker.REJOIN_OUT = 1` (a slot lost > 2 detections may retake a box outside the lines if it looks like its player) | 85.3 | 96.2 | 98.6 | 93.4 | 91.2 |
+| `HOLD_S = 1.5` (output keeps the last box of a hidden player up to 1.5 s, flag `tracker.held`) | 90.1 | 97.7 | 99.8 | 95.9 | 93.6 |
+| `FAR_ALWAYS = 1` (far-half crop detected on every detection) | 92.8 | 97.9 | 99.3 | **96.7** | **95.2** |
+
+Notes:
+- CROP_W: 100 % 91.9, 70 % 92.1, **50 % 92.8**, 35 % 91.8, 25 % 90.4. With the original ReID network 100 % -> 50 % gave
+  89.7 -> 91.2 (B 87.5 -> 94.0), so it is not specific to the fine-tuned net.
+- No effect, dropped: `W_APP` 2-6 (8 worse), `STEP_OUT_CONT` 0.6, `CROP_H` 0.7 / 0.85, extending `_prefer_own_weak` to
+  strong boxes, `Detector.far_on_miss_only = 0` alone (the far crop only runs below two far players, so it changes nothing).
+- HOLD_S 3.0 gave identical numbers to 1.5.  The held box is not a detection (never learnt from, `miss` keeps counting);
+  it is scored as "correct" when the player has not moved, so the figure is a little flattering.  Tests run with it off
+  (`tests/conftest.py`).
+- FAR_ALWAYS costs one more detector pass per detection (~0.12 s on CPU, ~ the full-frame pass); without it 95.9.
+- Continuous run before scoring (live-like, tracker started 90 s / 150 s before the labelled window, state of 93.4):
+  B 95.8, C 98.6 (warm 30: 96.2 / 98.6) - no look drift over 2.5 min.
+- Detector oracle (any box with conf >= 0.10 holds the label point): B and C 100 % strong boxes for all four players;
+  clip A P4 20/26 strong, 4 weak, 2 none.  What is left in A is crowd / merged boxes on the far side and P3 hidden behind
+  the near pair (9 s, 18 s).
+- All of this was tuned on these three clips: expect less on a new hall.
+
+## Outsiders and crossings (24 Dec 2026)
+
+`sweep_identity.py` now reports two scores: the raw tracker output, and **shown** = after `finalize_tracks` (gaps filled,
+smoothed), which is what the video, the statistics and live mode (1.3 s latency) use. `--dump DIR` keeps the records.
+
+| state (`reid_ft.onnx`) | raw | shown A / B / C | shown | wrong | missing | mean of worst offset |
+|---|---|---|---|---|---|---|
+| 19 Dec | 91.9 | 92.1 / 92.9 / 98.6 | 94.5 | 3.7 | 1.8 | 91.1 |
+| table above, last row | 96.7 | 92.8 / 98.8 / 99.3 | 97.0 | 2.2 | 0.8 | 95.6 |
+| + `TORSO` | 96.9 | 93.2 / 98.3 / 99.3 | 97.0 | 1.9 | 1.1 | 93.7 |
+| + `OUT_MEM`, `OUT_BACK` | 98.2 | 97.5 / 99.6 / 98.9 | 98.6 | 1.3 | 0.1 | 97.6 |
+| + `HOLD_BARE_S` = 0.4 and `_is_partner` (**current**) | 98.1 | 97.5 / 99.6 / 98.9 | **98.6** | 1.3 | 0.1 | **97.6** |
+
+- Cause of most outsider errors: accepted boxes ended 6-8 m behind the baseline. The "legs hidden, estimate the feet" rules
+  (`_recover_feet`, `_estimate_occluded_feet`, `_snap_far`) took a complete, smaller person further back for our player cut
+  off at the knees: with a low camera both heads are at the same height. `TORSO` compares the shoulder-hip length with the
+  size expected at both places (`_stands_far`); needs pose (`rtmpose_s.onnx`).
+- `OUT_MEM`: looks of people outside the lines, sampled once a second while all our players are visible. Share of outsiders
+  passing a look threshold that keeps 95 % of the player's own boxes: B P3 24 -> 5 %, C P4 12 -> 5 %, A P3 8 -> 3 %.
+- With the original ReID network (`yolo26n-reid.onnx`, the default) the current tracker scores 97.7 shown (94.6 / 99.2 / 99.3,
+  mean of worst 95.5); with `TORSO=0 OUT_MEM=0 HOLD_BARE_S=99` it scores 95.4 (91.5 / 96.7 / 97.9, mean of worst 92.7).
+- `HOLD_S` adds only ~0.4 to the shown score (2.5 to the raw one): most hidden moments are short and interpolated anyway.
+- Second set, no labels, judged by eye on film strips: 5 videos x 2 min, used for finding these causes (121 of ~9500
+  quarter-second samples wrong before, 48 of those still wrong after), then 5 x 1 min never looked at before (A 322 s, B 260 s,
+  C 598 s, D 310 s, E 287 s): better or equal overall in each of the five (a few samples worse in C), including a 5 s P1/P2 swap in D that is gone.
+- Clip A: somebody handles the camera at 250-278 s. A fixed court file is wrong after that (line match 0.28); the product
+  follows the move, a test harness with a fixed court does not.
+- The two court files of the team clips (D, E) were swapped until 24 Dec; the prelabels and the ReID harvest of those two made
+  before then used the wrong court. The prelabels were regenerated.
+- Distance (`_calm_path`): near players' tracks moved to the far half with realistic pixel jitter came out +46 % too long;
+  now about +1 % (near players -6 %). Simulation only, no measured ground truth.

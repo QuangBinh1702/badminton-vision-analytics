@@ -742,6 +742,7 @@ def test_yolox_and_rtmpose_decoding_and_deferred_pose(monkeypatch):
 
     # With both far and near players inside court, far_on_miss_only skips detect_far (det_calls == 1)
     # and deferred RTMPose only runs on the 2 on-court players, skipping the off-court spectator!
+    monkeypatch.setattr(SlotTracker, "FAR_ALWAYS", 0)
     pose_calls.clear()
     det_calls.clear()
     court = Court([(450, 180), (830, 180), (960, 680), (320, 680)])
@@ -892,3 +893,117 @@ def test_floor_below_a_head_is_consistent_with_the_height_there():
     xy = court.to_court([[cx, foot]])[0]
     # fixed point: the height used equals the reference rescaled to the floor point found
     assert foot - top == pytest.approx(t.ref_bh[s] * t._scale_between(t.ref_xy[s], xy), rel=2e-2)
+
+
+def test_hidden_player_keeps_last_box_for_a_moment_without_being_tracked(monkeypatch):
+    monkeypatch.setattr(SlotTracker, "HOLD_S", 1.5)
+    court = Court.coerce(CORNERS_IMG)
+    frame = np.full((1080, 1920, 3), (20, 50, 210), np.uint8)
+    t = SlotTracker(2, court, fps=30)
+    boxes = np.array([[x - 25, y - 160, x + 25, y] for x, y in court.to_image([[1, 11], [4, 2]])])
+    for _ in range(5):
+        t.update(frame, boxes, np.ones(2))
+    looks = t.looks[1]
+    rec = t.update(frame, boxes[:1], np.ones(1))
+    assert np.allclose(rec[1][0], boxes[1]) and t.held == {1}      # held, flagged ...
+    assert t.miss[1] == 1 and t.looks[1] == looks                      # ... and still counted as lost, nothing learnt
+    for _ in range(60):
+        t.skip()
+    rec = t.update(frame, boxes[:1], np.ones(1))                   # > 1.5 s later: let go
+    assert rec[1] is None and t.held == set()
+    rec = t.update(frame, boxes, np.ones(2))                       # seen again: the real box, not held
+    assert np.allclose(rec[1][0], boxes[1]) and t.held == set()
+
+
+def test_held_boxes_only_fill_what_cannot_be_interpolated():
+    from badminton_analytics.players import Held
+    at = lambda x: (np.array([x, 0., x + 10., 20.]), np.array([x / 100., 3.]))
+    gone = lambda n: [[Held(at(100.))] for _ in range(n)]
+    seen = [[at(100.)] for _ in range(5)]
+    back = [[at(200.)] for _ in range(5)]
+    short = finalize_tracks(seen + gone(19) + back, fps=30)[0]           # hidden 0.7 s: moves over smoothly
+    assert short["valid"].all() and abs(short["box"][14, 0] - 150) < 8
+    long = finalize_tracks(seen + gone(45) + [[None]] * 60 + back, fps=30)[0]    # too long: held, then nobody
+    assert long["valid"][:50].all() and abs(long["box"][40, 0] - 100) < 1 and not long["valid"][50:110].any()
+
+
+def _pose(box, torso, hips_at=0.55):
+    """Keypoints of an upright person in `box` whose shoulder-to-hip length is `torso` px."""
+    k = np.zeros((17, 3), np.float32)
+    cx, h = (box[0] + box[2]) / 2, box[3] - box[1]
+    sh = box[1] + 0.2 * h
+    for i, y in ((5, sh), (6, sh), (11, sh + torso), (12, sh + torso), (15, box[3]), (16, box[3])):
+        k[i] = (cx, y, 0.9)
+    return k
+
+
+def test_small_torso_means_standing_further_back_not_hidden_legs():
+    court = Court.coerce(CORNERS_IMG)
+    t = SlotTracker(4, court, fps=30)
+    at = np.array([3.0, 1.0])
+    t.ref_torso[2] = (40.0, at)
+    raw = np.array([3.0, -7.0])                      # where the short box ends on the floor
+    box = np.array([900.0, 400.0, 940.0, 500.0])
+    shrink = t._px_per_m(raw, 12.0) / t._px_per_m(at, 12.0)
+    assert shrink < 0.9
+    assert t._stands_far(2, raw, at, _pose(box, 40.0 * shrink))        # a spectator, seen whole
+    assert not t._stands_far(2, raw, at, _pose(box, 40.0))             # our player, legs hidden
+    assert not t._stands_far(2, raw, at, None)                         # no pose: as before
+    assert not t._stands_far(3, raw, at, _pose(box, 20.0))             # torso not learnt yet: as before
+
+
+def test_people_outside_the_lines_are_remembered_and_not_taken_for_a_player():
+    court = Court.coerce(CORNERS_IMG)
+    t = SlotTracker(4, court, fps=30)
+    t._has_reid = True
+    unit = lambda i: np.float32([0.6, 0.74] + [0.302 if j == i else 0.0 for j in range(6)])     # one stranger, varying a bit
+    player, stranger = np.float32([1] + [0] * 7), unit(5)
+    t.look = [player] * 4
+    looks = {}
+    t.appearance = lambda frame, boxes: [looks[tuple(b)] for b in boxes]
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    out = [(np.array([10.0 * i, 0, 10.0 * i + 5, 50]), np.zeros(2)) for i in range(4)]
+    boxes = np.array([[600.0 + 60 * i, 400, 640 + 60 * i, 500] for i in range(6)])
+    xy = np.array([[3.0, -5.0]] * 5 + [[3.0, 3.0]])                    # the last one is on the court
+    for i, b in enumerate(boxes):
+        looks[tuple(b)] = unit(i)
+    t._since = 100
+    t._remember_outsiders(frame, boxes, xy, out[:3] + [None])          # one of ours is missing: learn nothing
+    assert not t._outsiders and not t._is_outsider(stranger, 0.6)
+    t._remember_outsiders(frame, boxes, xy, out)
+    assert len(t._outsiders) == 5
+    t._remember_outsiders(frame, boxes, xy, out)                       # once a second is enough
+    assert len(t._outsiders) == 5
+    assert t._is_outsider(stranger, float(stranger @ player))
+    assert not t._is_outsider(player, 1.0)
+
+
+def test_held_box_is_released_when_nobody_hides_that_spot(monkeypatch):
+    monkeypatch.setattr(SlotTracker, "HOLD_S", 1.5)
+    t = SlotTracker(4, Court.coerce(CORNERS_IMG), fps=30)
+    t.box[2], t.pos[2] = np.array([900.0, 400.0, 940.0, 500.0]), np.array([3.0, 2.0])
+    front = np.array([880.0, 420.0, 960.0, 700.0])
+    t.miss[2] = 6
+    assert t._hold([None] * 4, [])[2] is not None                      # a missed detection or two
+    t.miss[2] = 30
+    assert t._hold([None] * 4, [front])[2] is not None                 # hidden behind somebody
+    assert t._hold([None] * 4, [])[2] is None                          # an empty spot
+    assert t._hold([None] * 4, [front + [300, 0, 300, 0]])[2] is None
+
+
+def test_distance_of_a_far_player_is_not_made_of_pixel_jitter():
+    court = Court.coerce(CORNERS_IMG)
+    fps, n = 60, 1200
+    rng = np.random.default_rng(1)
+    tt = np.arange(n) / fps
+    for y0, lo, hi in ((2.0, 0.8, 1.25), (11.0, 0.85, 1.1)):
+        true = np.stack([3 + 1.5 * np.sin(tt * 0.9), y0 + 0.8 * np.sin(tt * 1.3)], 1)
+        px = court.to_image(true) + np.stack([rng.normal(0, 1.5, n), rng.normal(0, 2.5, n)], 1)
+        xy = court.to_court(px)
+        rec = [[(np.array([p[0] - 20, p[1] - 100, p[0] + 20, p[1]]), q)] if i % 6 == 0 else [None] for i, (p, q) in enumerate(zip(px, xy))]
+        length = np.linalg.norm(np.diff(true, axis=0), axis=1).sum()
+        calm = finalize_tracks(rec, fps, hold=5, court=court)[0]
+        plain = finalize_tracks(rec, fps, hold=5)[0]
+        assert lo < calm["dist"][-1] / length < hi
+        assert np.allclose(calm["xy"], plain["xy"])                    # only the distance, not where he is drawn
+        assert calm["dist"][-1] <= plain["dist"][-1]

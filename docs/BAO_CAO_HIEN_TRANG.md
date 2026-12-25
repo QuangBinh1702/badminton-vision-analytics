@@ -2,7 +2,7 @@
 
 Ngày đo ban đầu: 13/12/2026 · Commit: `98ed70f` · Cập nhật 17/12/2026 sau 3 đợt khắc phục (mục 5.1–5.4) · **Cập nhật 19/12/2026**: đổi bộ dò người sang YOLOX-s + RTMPose, theo dõi định danh 4 người (mục 5.5, 6.3). Mục 6 ghi rõ cái gì đã sửa, cái gì chưa. Chi tiết từng đợt: `docs/KE_HOACH_TOI_UU.md`. **Các thay đổi 18–19/12 chưa commit.**
 
-> **Tóm tắt (19/12):** lỗi người thứ 4 ở sân xa bị mất tên hoặc bị đổi tên cho người khác đã **giảm rõ**: kiểm tra trên 3 đoạn video đánh đôi, đúng người tăng từ khoảng 80 % lên 91–92 %. Nhưng mới thử trên video của người phát triển nên **chưa chắc sẽ tốt như vậy ở sân khác**; nhóm cần thử trên video của mình (mục 5.5, 7).
+> **Tóm tắt (cập nhật 24/12):** lỗi người sân xa bị mất tên, bị tráo tên, hoặc tên nhảy sang người đứng ngoài sân đã **giảm rõ**. Trên 3 đoạn video đánh đôi có đáp án (mỗi đoạn chạy 6 lần rồi lấy trung bình), video kết quả gán đúng người **98,6 %** thời điểm kiểm tra; bản 19/12 đo cùng cách là 94,5 %. Bản mới cũng tốt hơn hoặc ngang bản cũ trên 5 đoạn khác chưa từng dùng để chỉnh (so bằng mắt). Tất cả vẫn là video của người phát triển, nên **nhóm cần thử ở sân khác** (mục 5.5, 7).
 
 ## 1. Bản AI hiện tại
 
@@ -66,7 +66,7 @@ Chi phí theo khung hình (1080p đơn, GPU): ~12,9 ms/khung hình; khung hình 
 - Replay highlight mỗi pha cầu, thẻ tổng kết MVP; **MVP và danh hiệu có trong API** (`awards`, từ 17/12).
 - Dịch vụ HTTP/WebSocket + trang demo; nhận RTSP/RTMP/HLS/file; tự kết nối lại khi luồng đứt, xếp hàng khi hết chỗ (từ 17/12).
 - Tự dò sân cả góc chéo/góc ngang ở sân phong trào (từ 17/12; trước chỉ góc truyền hình).
-- Test tự động: 86 → 100 đạt (17/12) → **157 đạt, 10 bỏ qua** (19/12).
+- Test tự động: 86 → 100 đạt (17/12) → 157 đạt, 10 bỏ qua (19/12) → **164 đạt, 10 bỏ qua** (24/12).
 
 **Độ chính xác / ổn định bước đầu:**
 | Hạng mục | Kết quả |
@@ -165,14 +165,38 @@ Năng lực đồng thời (1080p 60 fps đôi, thời gian thực cần 30 fps/
 |---|---|
 | Trước khi sửa | 80 % |
 | Sau khi làm việc 1 + 2 | 91 % |
-| Làm cả 1 + 2 + 3 | **92,5 %** |
+| Làm cả 1 + 2 + 3 | 92,5 % |
+
+Các số trên (19/12) là **một lần chạy** mỗi cấu hình, nên phụ thuộc may rủi vào khung hình nào được chọn để phát hiện. Từ 20/12 mỗi đoạn được chạy **6 lần với 6 điểm bắt đầu khác nhau rồi lấy trung bình** (`tools/sweep_identity.py`), và chấm trên **video kết quả** (đã nối các chỗ mất ngắn), tức là đúng cái người xem thấy.
+
+| Bản | Đúng người | Gán nhầm | Mất dấu | Lần chạy tệ nhất |
+|---|---|---|---|---|
+| 19/12 | 94,5 % | 3,7 % | 1,8 % | 91,1 % |
+| Sáng 24/12: chỉ nhìn phần giữa thân người, nhận lại người đứng sát vạch, giữ khung khi bị che, dò kỹ nửa sân xa | 97,0 % | 2,2 % | 0,8 % | 95,6 % |
+| **Bản hiện tại**: thêm 4 thay đổi bên dưới | **98,6 %** | 1,3 % | 0,1 % | **97,6 %** |
+
+Theo từng đoạn (bản hiện tại): A 97,5 %, B 99,6 %, C 98,9 %.
+
+**Bốn thay đổi mới nhất (24/12), nhắm vào hai lỗi chính là tráo tên và bắt nhầm người ngoài sân:**
+1. **Phân biệt "bị che chân" với "đứng xa thật".** Phần lớn người ngoài bị bắt nhầm đứng cách sân 6–8 m. Máy quay đặt thấp nên đầu họ ngang đầu cầu thủ, và phần mềm tưởng đó là cầu thủ bị che mất chân. Giờ phần mềm so chiều dài vai–hông: thân nhỏ hơn hẳn nghĩa là người đứng xa.
+2. **Nhớ mặt người ngoài sân.** Khoảng mỗi giây một lần, phần mềm ghi nhớ ngoại hình khán giả và người sân bên. Khi một cầu thủ bị mất dấu, ai giống người ngoài hơn giống cầu thủ thì bị loại. Nhờ vậy cầu thủ thật đứng sát vạch cũng được nhận lại nhanh hơn.
+3. **Không lấy đồng đội làm "người mới vào sân"** khi một cầu thủ đi vắng.
+4. **Khung giữ chỗ tự tắt** sau 0,4 giây nếu không có ai đứng che chỗ đó.
+
+**Kiểm tra trên video chưa dùng để chỉnh:** 5 đoạn × 1 phút (3 video trên và 2 video Hữu Chính, Huy nhỏ), so bản sáng 24/12 với bản hiện tại bằng mắt tại những chỗ hai bản khác nhau. Trên các chỗ đó không còn thấy tên nhảy sang người ngoài khi cầu thủ bị che. Ở video Hữu Chính, bản cũ tráo P1/P2 khoảng 5 giây khi hai người áo đen đi ngang nhau, bản mới giữ đúng. Đây là xem bằng mắt, không phải tỉ lệ phần trăm.
 
 **Cần lưu ý trước khi tin con số:**
-- Chỉ thử trên 3 đoạn video trên (cùng một người quay). Mới có 239 điểm kiểm tra, ít, chênh vài phần trăm coi như nhiễu.
-- Phần lớn mức tăng đến từ **một lần đổi tên lớn** (đoạn C, giây ~153). Hai đoạn A và B gần như không đổi.
+- Chỉ thử trên 3 đoạn video trên (cùng một người quay). Mới có 239 điểm kiểm tra, ít, chênh vài phần trăm coi như nhiễu. **Các cải tiến 20–24/12 được chọn bằng chính 3 đoạn này**, nên con số 98,6 % có phần "học vẹt" theo chúng; ở sân khác nên kỳ vọng thấp hơn.
+- Tính năng giữ khung cũ khi bị che (`HOLD_S`) làm con số đẹp hơn thực tế một chút: người bị che nhưng đứng yên được tính là "đúng" dù phần mềm không thật sự nhìn thấy. Khung giữ này được gắn cờ (`tracker.held`) để phần hiển thị biết đó là khung giữ chỗ. Trong video kết quả, lợi ích riêng của tính năng này nhỏ (khoảng 0,4 điểm).
+- Dò kỹ nửa sân xa ở mọi lần phát hiện tốn thêm khoảng 0,12 giây mỗi lần phát hiện trên CPU (gần gấp đôi thời gian của bộ phát hiện). Nếu live bị chậm, đặt `FAR_ALWAYS = 0` trong `badminton_analytics/players.py` (mất khoảng 0,7 điểm ở bản sáng 24/12; chưa đo lại ở bản hiện tại).
+- Phần còn lại đang sai: đoạn A lúc khán giả đứng đông ngay sau người bị che; lúc bốn người đứng túm lại giữa hai pha; vài giây đầu khi phần mềm chưa kịp học ngoại hình cầu thủ.
+- **Sân sai thì theo dõi người hỏng theo.** Hai file sân `huu_chinh_vs_double_huy.json` và `huy_nho_trung_vs_tuan_anh.json` trước đây bị đặt nhầm cho nhau, đã sửa 24/12. Khi chạy offline với `--court`, phần mềm giờ cảnh báo nếu sân không khớp vạch trong video. Nếu không chắc, bỏ `--court` để tự dò sân.
+- Video A có người cầm vào máy quay ở giây 250–278. Phần mềm tự bám lại đúng sân sau đó, nhưng số liệu trong khoảng này không đáng tin.
+- (Về bảng 80 → 92,5 % ngày 19/12) Phần lớn mức tăng đến từ **một lần đổi tên lớn** (đoạn C, giây ~153). Hai đoạn A và B gần như không đổi.
 - Hai trong ba đoạn thuộc video mà mạng nhận diện đã được huấn luyện, nên một phần mức tăng là do "đã quen sân đó". Video chưa từng thấy (A) gần như không tốt hơn. **Chưa thử ở sân khác.**
 - Các con số 91 % và 92,5 % ở trên là khi dùng mạng nhận diện mới `reid_ft.onnx`. Nếu chỉ dùng mạng cũ cộng việc 2: 89,5 % (tùy chọn 3 không giúp thêm, còn 86,6 %, chênh nhỏ coi như nhiễu). Tức là phần lớn lợi ích đến từ việc 2; mạng mới giúp thêm khoảng 1–6 điểm.
-- Mặc định chưa đổi: vẫn dùng mạng cũ và tùy chọn 3 vẫn tắt. Chờ nhóm thử thêm trên video của mình.
+- Mặc định chưa đổi: vẫn dùng mạng cũ và tùy chọn 3 vẫn tắt. Chờ nhóm thử thêm trên video của mình. (Các cải tiến 20–24/12 là mặc định trong code, nhưng số 98,6 % đo với mạng mới `reid_ft.onnx`. Với mạng cũ, vốn là mặc định, bản hiện tại đạt **97,7 %** (lần chạy tệ nhất 95,5 %); tắt các thay đổi 1, 2 và 4 ở trên thì còn 95,4 % (tệ nhất 92,7 %). Tức là các thay đổi này có ích với cả hai mạng, còn mạng mới chỉ hơn khoảng 1 điểm.)
+- Cần đủ **3 file trọng số** để ra đúng kết quả: `reid_ft.onnx`, `yolox_s_badminton_v1.onnx` và `rtmpose_s.onnx`. Thiếu `rtmpose_s.onnx` thì phần tư thế tắt ngầm, không báo lỗi và kết quả khác đi.
 - Đã thử một bộ theo dõi khác (kiểu ByteTrack) nhưng kém hơn (chỉ 61 % đúng) nên **không dùng và đã xóa khỏi code**.
 
 Chi tiết kỹ thuật (cách đo, từng thử nghiệm): `eval/identity/README.md`.
@@ -193,10 +217,10 @@ Chi tiết kỹ thuật (cách đo, từng thử nghiệm): `eval/identity/READM
 
 **6.3. Bắt người**
 - ✅ Video phong trào: theo dõi người 0–51 % → 94–96 %.
-- ◐ Đánh đôi đổi tên nhầm: đã giảm rõ (đúng người khoảng 80 → 91–92 %, mục 5.5) nhưng mới thử trên video của người phát triển. Cần thử trên video và sân khác của nhóm.
+- ◐ Đánh đôi đổi tên nhầm: đã giảm rõ (98,6 % đúng người trên 3 đoạn có đáp án, mục 5.5) nhưng mới thử trên video của người phát triển. Cần thử trên video và sân khác của nhóm.
 - ◐ Mặc định chưa đổi: mạng nhận diện mới (`reid_ft.onnx`) và `--perspective-height` đang để tuỳ chọn, chờ thử thêm.
-- ✗ Người đứng ngoài sân (khán giả, trọng tài) đôi lúc vẫn bị nhầm là người chơi; để sửa hẳn cần huấn luyện lại bộ phát hiện người (phải gán tay khoảng 500 ảnh).
-- ✗ Quãng đường tính từ đáy bbox (bật nhảy cộng thêm, dao động ±25 %).
+- ◐ Người đứng ngoài sân (khán giả, sân bên) bị nhầm là người chơi: đã giảm rõ (24/12), còn sót khi khán giả đứng đông ngay sau lưng người bị che. Chưa cần huấn luyện lại bộ phát hiện.
+- ◐ Quãng đường tính từ đáy khung người. Người ở xa từng bị cộng thêm khoảng 46 % vì khung rung vài pixel; 24/12 đã khử rung theo khoảng cách. Trong phép thử mô phỏng, trung bình người ở xa lệch khoảng 1 %, người ở gần thấp hơn khoảng 6 %. Chưa so với quãng đường đo thật; bật nhảy vẫn bị cộng thêm.
 - ✗ Live đếm ít cú hơn offline ở Hữu Chính (31–33 so với 42).
 
 **6.4. Bắt sân / góc quay / ánh sáng**
