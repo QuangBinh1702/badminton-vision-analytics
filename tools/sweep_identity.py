@@ -75,12 +75,13 @@ class CachedAppearance:
     """Memoises the looks per (frame, boxes, crop settings, network): re-running with other tracker settings is fast."""
 
     def __init__(self, app, reid, path):
+        from badminton_analytics.models import file_tag
         self.app, self.path, self.frame, self.new = app, path, 0, False
         self.memo = {}
         if path and os.path.exists(path):
             with open(path, "rb") as fh:
                 self.memo = pickle.load(fh)
-        self.tag = (os.path.basename(str(reid)), os.path.getsize(reid) if reid and os.path.exists(reid) else 0)
+        self.tag = file_tag(reid)
 
     def __getattr__(self, k):
         return getattr(self.app, k)
@@ -106,7 +107,7 @@ def run_one(job):
     from badminton_analytics.players import (Appearance, SlotTracker, detect_due, detect_stride, finalize_tracks,
                                             reacquire_frames)
     from badminton_analytics.yolox_pose import YoloxDetector
-    from tools.track_clip import CachedDetector
+    from tools.track_clip import CachedDetector, detector_tag
 
     labels_path, court_path, video, off, warm, reid, cache, perspective, sets, detector, pose, *dump = job
     lab = load_labels(labels_path)
@@ -118,7 +119,8 @@ def run_one(job):
     f0 = int(round(t0 * fps)) + off
     n = int(round((lab.labels[-1]["t"] + 1.0) * fps)) - f0
     cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
-    det = CachedDetector(YoloxDetector(detector, pose=pose), cache)
+    det = CachedDetector(YoloxDetector(detector, pose=pose), cache,
+                         detector_tag(detector, pose, **{k: v for k, v in sets.items() if k.startswith("Detector.")}))
     before = set(det.memo)
     for k, v in sets.items():             # NAME=VALUE sets a SlotTracker constant, Appearance.NAME=VALUE an Appearance one, Detector.NAME=VALUE a YoloxDetector one
         setattr(Appearance if k.startswith("Appearance.") else YoloxDetector if k.startswith("Detector.") else SlotTracker, k.split(".")[-1], v)

@@ -8,8 +8,8 @@ Used to compare trackers on the same footage without the whole pipeline (events,
     --tracker slot            SlotTracker (the pipeline's tracker)
     --tracker slot --perspective   ... with perspective_height=True
 
-Detector outputs can be cached on disk (--det-cache FILE, keyed by a hash of the pixels): re-running a tracker
-variant on the same frames then costs seconds instead of minutes.  --court takes a JSON with "corners" (or
+Detector outputs can be cached on disk (--det-cache FILE, keyed by a hash of the pixels and of the networks): re-running a
+tracker variant on the same frames then costs seconds instead of minutes.  --court takes a JSON with "corners" (or
 "court_corners", as in <out>_stats.json).  Output pickle: {"records", "fps", "events", "start_frame"}, readable
 by tools/eval_identity.py (use --offset START_FRAME there) and tools/label_players.py (--records).
 """
@@ -28,6 +28,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from badminton_analytics.court import Court  # noqa: E402
 from badminton_analytics.identity_eval import format_scores, load_labels, score_identity  # noqa: E402
+from badminton_analytics.models import file_tag  # noqa: E402
 from badminton_analytics.players import Appearance, SlotTracker, detect_due, detect_stride, reacquire_frames  # noqa: E402
 from badminton_analytics.yolox_pose import YoloxDetector  # noqa: E402
 
@@ -40,17 +41,23 @@ def _crc(*arrs):
     return c
 
 
+def detector_tag(detector, pose, **settings):
+    """What a detector's answers depend on besides the picture: the content of its two files, and settings."""
+    return (file_tag(detector), file_tag(pose), tuple(sorted(settings.items())))
+
+
 class CachedDetector:
-    """Wraps a detector: every detection call is memoised on disk by a hash of its input pixels."""
+    """Wraps a detector: every detection call is memoised on disk by a hash of its input pixels and by `tag`,
+    which says what networks (and settings) made it: see detector_tag."""
     NAMES = {"detect_candidates", "detect_local", "detect_far", "pose", "detect_pose_local", "detect_pose_far"}
 
-    def __init__(self, det, path):
-        self.det, self.path, self.dirty = det, path, False
+    def __init__(self, det, path, tag):
+        self.det, self.path, self.tag, self.dirty = det, path, tag, False
         self.memo = pickle.load(open(path, "rb")) if path and os.path.exists(path) else {}
 
     def _cached(self, name, fn):
         def f(*a):
-            key = (name, _crc(*a))
+            key = (self.tag, name, _crc(*a))
             if key not in self.memo:
                 self.memo[key] = fn(*a)
                 self.dirty = True
@@ -90,7 +97,7 @@ def main(argv=None):
     fps = cap.get(cv2.CAP_PROP_FPS)
     f0, n = int(round(a.start * fps)), int(round(a.dur * fps))
     cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
-    det = CachedDetector(YoloxDetector(a.detector, pose=a.pose), a.det_cache)
+    det = CachedDetector(YoloxDetector(a.detector, pose=a.pose), a.det_cache, detector_tag(a.detector, a.pose))
     app = Appearance(a.reid, None)
     kw = dict(reacquire_after=reacquire_frames(fps), fps=fps, appearance=app)
     tr = SlotTracker(4, court, local_detector=det.detect_local, perspective_height=a.perspective, **kw)

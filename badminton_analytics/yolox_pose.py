@@ -1,6 +1,7 @@
 """Apache-2.0 ONNXRuntime person detector (YOLOX) and top-down pose estimator (RTMPose)."""
 from __future__ import annotations
 
+import warnings
 from functools import lru_cache
 
 import cv2
@@ -19,7 +20,14 @@ def _ort_session(onnx_path: str, device=None):
     providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if (use_cuda and "CUDAExecutionProvider" in avail) else ["CPUExecutionProvider"]
     if providers[0] == "CPUExecutionProvider":
         opts.intra_op_num_threads = 4
-    return ort.InferenceSession(onnx_path, sess_options=opts, providers=providers)
+    sess = ort.InferenceSession(onnx_path, sess_options=opts, providers=providers)
+    # asked for the GPU but not there (the plain onnxruntime package) or its CUDA libraries did not load
+    used = sess.get_providers() if hasattr(sess, "get_providers") else providers
+    if use_cuda and "CUDAExecutionProvider" not in used:
+        warnings.warn("a GPU was asked for, but this ONNX Runtime cannot use it: people are detected on the CPU, many times "
+                      "slower. Install the GPU build: pip uninstall onnxruntime, then pip install onnxruntime-gpu "
+                      "(matching your CUDA version)", RuntimeWarning)
+    return sess
 
 
 @lru_cache(maxsize=8)
@@ -100,6 +108,7 @@ class YoloxDetector:
 
     defer_pose = True
     far_on_miss_only = True
+    court_crop = True          # may be given only the part of the frame around the court
 
     def __init__(self, weights: str, device=None, imgsz: int = 640, conf: float = 0.25, nms_thr: float = 0.45,
                  pose: str | RtmposeEstimator | None = None, local_pose: bool = False):

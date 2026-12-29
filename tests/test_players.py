@@ -124,6 +124,7 @@ def test_weak_proposals_only_recover_existing_tracks_without_extra_yolo():
 
     class Detector:
         conf = 0.25
+        court_crop = True
 
         def detect_candidates(self, image):
             return boxes - [x, y, x, y], np.array([0.9, 0.14])
@@ -157,17 +158,17 @@ def test_weak_box_without_clean_appearance_requires_recent_box_continuity():
     assert t.looks[1] == 0 and t.n_searches == 0
 
 
-def test_custom_detector_retains_single_call_contract():
+def test_custom_detector_gets_the_whole_frame_in_a_single_call():
     t, frame, boxes = _local_tracker(None)
-    x, y, _, _ = court_roi(t.court, frame.shape)
+    assert court_roi(t.court, frame.shape) is not None       # the built-in detectors only get this part
     calls = []
 
     def detector(image):
         calls.append(image.shape)
-        return boxes - [x, y, x, y], np.ones(2)
+        return boxes, np.ones(2)
 
     assert np.allclose([r[0] for r in t.detect(frame, detector)], boxes)
-    assert len(calls) == 1
+    assert calls == [frame.shape]
 
 
 def test_far_player_keeps_identity_when_occluded_by_opponent():
@@ -588,6 +589,7 @@ def test_pose_detector_uses_shoulder_anchor_when_ankles_hidden_and_racket_raised
 
     class FakePoseDet:
         conf = 0.25
+        court_crop = True
         is_pose = True
 
         def detect_pose_candidates(self, crop):
@@ -655,6 +657,7 @@ def test_pose_far_roi_crop_merges_far_players_when_main_pass_misses_them():
 
     class FakeFarPoseDet:
         conf = 0.25
+        court_crop = True
         is_pose = True
 
         def detect_pose_candidates(self, crop):

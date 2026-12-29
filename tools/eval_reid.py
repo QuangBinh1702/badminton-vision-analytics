@@ -5,7 +5,8 @@
                               --onnx weights/yolo26n-reid.onnx runs/reid_ft.onnx
 
 For every labelled time the detector is run, the box that holds a labelled player's chest point (and no other
-labelled point, with little overlap from other boxes) is cropped, and the crops are embedded with each network.
+labelled point, with little overlap from other boxes) is cropped as the tracker does (the middle half of the box,
+Appearance.CROP_W), and the crops are embedded with each network.
 Reported per clip (identities are only compared inside a clip):
 
   AUC      probability that a same-player pair at least 1 s apart is more similar than a different-player pair
@@ -15,7 +16,8 @@ Reported per clip (identities are only compared inside a clip):
   AUC-far  AUC restricted to pairs of two far-side players (P3 vs P4: both small, often the hardest pair)
 
 'emb' is the network alone, 'full' the descriptor the tracker uses (colour histograms + network).
-Crops are cached in --cache (an .npz per clip), so adding a network later costs seconds.
+Crops are cached in --cache (an .npz per clip, made again when labels, court, detector or crop settings change), so
+adding a network later costs seconds.
 """
 from __future__ import annotations
 
@@ -31,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
 from badminton_analytics.identity_eval import _holds  # noqa: E402
+from badminton_analytics.models import file_tag  # noqa: E402
 from badminton_analytics.players import Appearance, _parts_hist  # noqa: E402
 from badminton_analytics.reid_harvest import iou_matrix  # noqa: E402
 from badminton_analytics.reid_metrics import metrics  # noqa: E402
@@ -38,10 +41,13 @@ from badminton_analytics.reid_metrics import metrics  # noqa: E402
 
 def collect(labels_path, court_path, detector, cache=None):
     """-> dict(crops (N,256,128,3) uint8, pid (N,), t (N,), players [names])."""
+    from harvest_reid import detect_sample, load_court, look_crop
+    key = repr((file_tag(labels_path), file_tag(court_path), file_tag(detector), Appearance.CROP_W, Appearance.CROP_H))
     if cache and os.path.exists(cache):
         z = np.load(cache, allow_pickle=True)
-        return dict(crops=z["crops"], pid=z["pid"], t=z["t"], players=list(z["players"]))
-    from harvest_reid import detect_sample, load_court
+        if "key" in z and str(z["key"]) == key:
+            return dict(crops=z["crops"], pid=z["pid"], t=z["t"], players=list(z["players"]))
+        print(f"{cache}: made with other labels, detector or crop settings - collecting again", flush=True)
     from badminton_analytics.yolox_pose import YoloxDetector
     doc = json.load(open(labels_path, encoding="utf-8"))
     court, det = load_court(court_path), YoloxDetector(detector)
@@ -70,8 +76,7 @@ def collect(labels_path, court_path, detector, cache=None):
             b = boxes[i]
             if len(boxes) > 1 and iou_matrix(b[None], np.delete(boxes, i, 0)).max() > 0.15:
                 continue
-            x1, y1, x2, y2 = (int(round(v)) for v in b)
-            crop = frame[max(0, y1):y2, max(0, x1):x2]
+            crop = look_crop(frame, b)
             if crop.size:
                 crops.append(cv2.resize(crop, (128, 256)))
                 pid.append(players.index(name))
@@ -79,7 +84,7 @@ def collect(labels_path, court_path, detector, cache=None):
     out = dict(crops=np.array(crops, np.uint8), pid=np.array(pid), t=np.array(ts, float), players=players)
     if cache:
         os.makedirs(os.path.dirname(os.path.abspath(cache)), exist_ok=True)
-        np.savez_compressed(cache, **out)
+        np.savez_compressed(cache, key=key, **out)
     return out
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import os
 import urllib.request
+import warnings
 from dataclasses import dataclass
 from typing import Callable
 
@@ -66,6 +67,11 @@ def _sha256(path):
     return h.hexdigest()
 
 
+def file_tag(path) -> str:
+    """Short fingerprint of a file's content ('' if there is none), for the keys of cached results."""
+    return _sha256(path)[:16] if path and os.path.isfile(path) else ""
+
+
 def ensure_weights(path=None, log=print) -> str:
     """Download whatever is missing into the weights directory (checksum verified). -> directory."""
     d = weights_dir(path)
@@ -97,14 +103,17 @@ def ensure_weights(path=None, log=print) -> str:
 class YoloDetector:
     """Default person detector (Ultralytics YOLO11n / YOLO11n-pose, COCO class 0). Any callable
     frame_bgr -> (boxes xyxy (N, 4), confidences (N,)) can be used in its place.
-    Custom detectors may also expose detect_local(crop) with the same return
-    format, in crop coordinates, to opt into missing-player searches."""
+    It is given the whole frame. Custom detectors may also expose detect_local(crop) with the same
+    return format, in crop coordinates, to opt into missing-player searches, and set court_crop = True
+    to be given only the part of the frame around the court (again answering in crop coordinates)."""
 
-    def __init__(self, weights: str, device=None, imgsz: int = 960, conf: float = 0.25):
+    court_crop = True
+
+    def __init__(self, weights: str, device=None, imgsz: int = 960, conf: float = 0.25, use_pose: bool = True):
         from ultralytics import YOLO
         self.model = YOLO(weights)
         self.device, self.imgsz, self.conf = device, imgsz, conf
-        self.is_pose = (getattr(self.model, "task", None) == "pose")
+        self.is_pose = use_pose and (getattr(self.model, "task", None) == "pose")
 
     def __call__(self, frame_bgr):
         return detect_people(self.model, frame_bgr, conf=self.conf, imgsz=self.imgsz, device=self.device)
@@ -157,9 +166,21 @@ class Models:
 _tracknets = {}
 
 
-def _default_detector(weights_dir_path: str, yolo=None, pose=None, *, device=None, imgsz: int = 960):
-    """Build ONNXRuntime YOLOX (+ optional RTMPose) or fallback Ultralytics YOLO detector."""
-    if pose is not None and str(pose).strip().lower() in ("none", "off", "false", ""):
+def _have_onnxruntime() -> bool:
+    try:
+        import onnxruntime  # noqa: F401
+    except (ImportError, OSError):          # not installed, or its libraries do not load here
+        return False
+    return True
+
+
+def _pose_off(pose) -> bool:
+    return pose is not None and str(pose).strip().lower() in ("none", "off", "false", "")
+
+
+def _detector_files(weights_dir_path: str, yolo=None, pose=None):
+    """-> (person detector file, pose file or None): what _default_detector loads for these arguments."""
+    if _pose_off(pose):
         pose_path = None
     elif pose is not None:
         pose_path = pose
@@ -171,14 +192,44 @@ def _default_detector(weights_dir_path: str, yolo=None, pose=None, *, device=Non
         det_path = yolo
     else:
         candidates = ("yolox_s.onnx", "yolo11n-pose.pt", "yolo11n.pt")
+        if not _have_onnxruntime():
+            candidates = candidates[1:]
         det_path = next((os.path.join(weights_dir_path, n) for n in candidates
                          if os.path.exists(os.path.join(weights_dir_path, n))),
                         os.path.join(weights_dir_path, "yolo11n.pt"))
+    return det_path, (pose_path if str(det_path).lower().endswith(".onnx") else None)
 
+
+def _default_detector(weights_dir_path: str, yolo=None, pose=None, *, device=None, imgsz: int = 960):
+    """Build ONNXRuntime YOLOX (+ optional RTMPose) or fallback Ultralytics YOLO detector."""
+    det_path, pose_path = _detector_files(weights_dir_path, yolo, pose)
     if str(det_path).lower().endswith(".onnx"):
+        if not _have_onnxruntime():
+            raise ImportError(f"{det_path} needs ONNX Runtime: pip install onnxruntime (NVIDIA GPU: onnxruntime-gpu instead)")
         from .yolox_pose import YoloxDetector
         return YoloxDetector(det_path, device=device, pose=pose_path)
-    return YoloDetector(det_path, device=device, imgsz=imgsz)
+    if yolo is None and os.path.exists(os.path.join(weights_dir_path, "yolox_s.onnx")):
+        warnings.warn(f"onnxruntime is not installed: players are detected with {os.path.basename(det_path)} instead of "
+                      "yolox_s.onnx (pip install onnxruntime, or onnxruntime-gpu for an NVIDIA GPU)", RuntimeWarning)
+    if pose is not None and not _pose_off(pose):
+        warnings.warn(f"pose network {pose} is not used: it works with an .onnx person detector only, not with "
+                      f"{os.path.basename(det_path)}", RuntimeWarning)
+    return YoloDetector(det_path, device=device, imgsz=imgsz, use_pose=not _pose_off(pose))
+
+
+def models_key(weights=None, *, yolo=None, tracknet=None, detector=None, pose=None, reid=None) -> tuple:
+    """Which networks load_models would use for these arguments, by content: ((role, sha256 or None), ...).
+    Results made with other files (retrained, added to or replaced in the weights directory) are out of date.
+    Your own `detector` cannot be looked into: only that there is one."""
+    d = weights_dir(weights)
+    files = dict(tracknet=tracknet or os.path.join(d, "TrackNet_best.pt"), reid=reid or os.path.join(d, "yolo26n-reid.onnx"))
+    if detector is None:
+        files["detector"], files["pose"] = _detector_files(d, yolo, pose)
+        files["yolo_pose"] = "off" if _pose_off(pose) else None
+    else:
+        files["detector"] = "custom"
+    return tuple((k, _sha256(f) if f and os.path.isfile(f) else f if f in ("off", "custom") else None)
+                 for k, f in sorted(files.items()))
 
 
 def load_models(weights=None, device=None, *, yolo=None, tracknet=None, detector=None, imgsz=960,

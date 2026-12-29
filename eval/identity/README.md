@@ -80,12 +80,19 @@ The generic ReID network (`yolo26n-reid.onnx`) is fine-tuned on tracklet crops f
 harvested at all).  Contrastive loss between coexisting tracklets + a pull towards the original embedding (`--kd 0.5`).
 It trains on a CPU in 4-20 minutes (0.7-1 s/step); AUC on the labelled crops plateaus after ~400 steps.
 
-ReID only (`tools/eval_reid.py`, 3 clips, mean; 'emb' = network alone, 'full' = descriptor used by the tracker):
+ReID only (`tools/eval_reid.py`, 3 clips, mean; crops of the whole box, as measured on 19 Dec; 'emb' = network alone, 'full' = descriptor used by the tracker):
 
 | network | emb AUC | full AUC | AUC P4 pairs (full) | AUC P3-vs-P4 (full) |
 |---|---|---|---|---|
 | original | 0.869 | 0.926 | 0.933 | 0.851 |
 | fine-tuned 1200 steps | 0.934 | 0.953 | 0.945 | 0.883 |
+
+Again on 29 Dec with crops cut as the tracker does (middle half of the box, `Appearance.CROP_W`), which is what counts:
+
+| network | emb AUC | full AUC | AUC P4 pairs (full) | AUC P3-vs-P4 (full) |
+|---|---|---|---|---|
+| original | 0.919 | 0.957 | 0.961 | 0.917 |
+| `reid_ft.onnx` | 0.966 | 0.976 | 0.972 | 0.941 |
 
 End to end (SlotTracker, `--reid <network>`; the 300/1200-step networks were local CPU pilots and are no longer kept, same 239 labelled points, correct %):
 
@@ -174,7 +181,8 @@ smoothed), which is what the video, the statistics and live mode (1.3 s latency)
 | table above, last row | 96.7 | 92.8 / 98.8 / 99.3 | 97.0 | 2.2 | 0.8 | 95.6 |
 | + `TORSO` | 96.9 | 93.2 / 98.3 / 99.3 | 97.0 | 1.9 | 1.1 | 93.7 |
 | + `OUT_MEM`, `OUT_BACK` | 98.2 | 97.5 / 99.6 / 98.9 | 98.6 | 1.3 | 0.1 | 97.6 |
-| + `HOLD_BARE_S` = 0.4 and `_is_partner` (**current**) | 98.1 | 97.5 / 99.6 / 98.9 | **98.6** | 1.3 | 0.1 | **97.6** |
+| + `HOLD_BARE_S` = 0.4 and `_is_partner` | 98.1 | 97.5 / 99.6 / 98.9 | 98.6 | 1.3 | 0.1 | 97.6 |
+| + fixes from code review, 29 Dec (**current**) | 97.7 | 96.7 / 99.6 / 99.1 | **98.5** | 1.5 | 0.0 | **97.2** |
 
 - Cause of most outsider errors: accepted boxes ended 6-8 m behind the baseline. The "legs hidden, estimate the feet" rules
   (`_recover_feet`, `_estimate_occluded_feet`, `_snap_far`) took a complete, smaller person further back for our player cut
@@ -182,8 +190,13 @@ smoothed), which is what the video, the statistics and live mode (1.3 s latency)
   size expected at both places (`_stands_far`); needs pose (`rtmpose_s.onnx`).
 - `OUT_MEM`: looks of people outside the lines, sampled once a second while all our players are visible. Share of outsiders
   passing a look threshold that keeps 95 % of the player's own boxes: B P3 24 -> 5 %, C P4 12 -> 5 %, A P3 8 -> 3 %.
-- With the original ReID network (`yolo26n-reid.onnx`, the default) the current tracker scores 97.7 shown (94.6 / 99.2 / 99.3,
+- With the original ReID network (`yolo26n-reid.onnx`, the default) the current tracker scores 97.7 shown (95.0 / 99.2 / 99.1,
   mean of worst 95.5); with `TORSO=0 OUT_MEM=0 HOLD_BARE_S=99` it scores 95.4 (91.5 / 96.7 / 97.9, mean of worst 92.7).
+- Code review fixes: no change overall within noise. The one that matters on footage is `_merge_far` no longer dropping a far
+  player nested in a near player's box: clip A 97.3 -> 96.7 (about 3 of 516 judged points), but on the unlabelled windows P4 of D is kept for ~4 s
+  (25.7-29.7 s) where he was lost and no longer jumps to an outsider at 33 s, and P4 of C2 no longer jumps to his partner at 13-14 s.
+- `ENTER_FAR`: a far player a few pixels behind the baseline may start in an empty slot, but only after `ENTER_WAIT_S` = 1 s.
+  Without the wait a spectator became P4 at once (clip A, start at 7 s) because the real player's box was missing for one frame.
 - `HOLD_S` adds only ~0.4 to the shown score (2.5 to the raw one): most hidden moments are short and interpolated anyway.
 - Second set, no labels, judged by eye on film strips: 5 videos x 2 min, used for finding these causes (121 of ~9500
   quarter-second samples wrong before, 48 of those still wrong after), then 5 x 1 min never looked at before (A 322 s, B 260 s,

@@ -120,7 +120,7 @@ Tham số của `LiveAnalyzer`:
 | `detect_fps` | 5 (đơn) / 10 (đôi) | số lần dò người mỗi giây; khung hình giữa được nội suy. `0` = mọi khung hình. Ở 5 fps: cùng cú đánh/người đánh/kết luận in-out như dò mọi khung hình trên các clip mẫu đánh đơn, quãng đường thấp hơn ~2–5 % |
 | `player_stride` | theo `detect_fps` | dò người mỗi N khung hình (ghi đè `detect_fps`); bị giới hạn ≤ `latency_frames − 9` để khung hình không bị chốt trước lần dò kế tiếp |
 | `background` | median trượt | ảnh nền 288×512 RGB cố định cho TrackNet (ví dụ ảnh sân trống) |
-| `detector` | YOLO11n | hàm `frame_bgr -> (boxes_xyxy (N,4), conf (N,))` của bạn, nếu muốn thay model phát hiện người |
+| `detector` | YOLOX-s (YOLO11n nếu thiếu `onnxruntime`) | hàm `frame_bgr -> (boxes_xyxy (N,4), conf (N,))` của bạn, nếu muốn thay model phát hiện người. Hàm nhận **cả khung hình** và trả toạ độ trên khung hình đó. Nếu đặt thuộc tính `court_crop = True`, hàm chỉ nhận phần ảnh quanh sân và trả toạ độ trên phần ảnh đó (nhanh hơn, người ở xa to hơn) |
 | `models`, `weights`, `device` | tự nạp | dùng lại model đã nạp / thư mục weights / `"cuda"`, `"cpu"` |
 
 Minh chứng Challenge (ảnh + video cho mỗi lần cầu chạm sân):
@@ -384,6 +384,8 @@ badminton-analytics weights                      # hoặc đặt BADMINTON_WEIGH
 badminton-analytics live video_cua_ban.mp4 --jsonl thu.jsonl --max-frames 600
 ```
 Dòng log cuối cho biết tốc độ xử lý (`… fps on cuda`): phải **lớn hơn fps của nguồn** thì mới chạy live được.
+Máy có GPU NVIDIA cần `onnxruntime-gpu` thay cho `onnxruntime` (xem mục Cài đặt trong [README](../README.md)); nếu thấy cảnh báo
+`a GPU was asked for, but this ONNX Runtime cannot use it` thì bộ phát hiện người đang chạy bằng CPU.
 
 Giới hạn và giấy phép (YOLO11 là AGPL-3.0): xem [README](../README.md).
 

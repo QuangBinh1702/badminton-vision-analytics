@@ -164,6 +164,8 @@ hai người khác nhau (chi tiết: `badminton_analytics/reid_harvest.py`).
 ```powershell
 # 1. Cắt crop từ mỗi video (CPU, ~15 phút / video 7 phút; --exclude để chừa các đoạn đã gán nhãn dùng đánh giá)
 & $py tools/harvest_reid.py "D:\VID20261205195615.mp4" --court eval/courts/vid195615.json --name vid195615 --out badminton_data/reid --stride 12 --exclude 90-120
+#    Đổi --exclude / --stride / sân / model thì tool tự dò lại. Crop chỉ lấy nửa giữa của box, đúng như lúc theo dõi
+#    (Appearance.CROP_W): crop cắt trước 28/12/2026 lấy cả box, nên cắt lại trước khi train lần sau.
 # 2. Crop gán tay để theo dõi chất lượng (không dùng để train) + số liệu của mạng gốc
 & $py tools/eval_reid.py --clip eval/identity/vid195615_90-120s.json eval/courts/vid195615.json
 # 3. Đóng gói cho Colab, upload badminton_data/reid_kit.zip lên My Drive/Badminton

@@ -24,13 +24,13 @@ from .events import SHOT_LABELS, HitSequencer, hit_candidates, hit_scores
 from .highlights import (PRE_S, POST_S, HighlightRecorder, highlight_frames, pick_highlights, public_awards,
                          rally_highlights, render_highlight, shot_score, summary_card)
 from .live import LiveAnalyzer, LiveRenderer, analysis_step, default_names, player_state, public_hit
-from .models import load_models
+from .models import load_models, models_key
 from .players import SlotTracker, detect_due, detect_stride, finalize_tracks, reacquire_frames, recourt
 from .render import HUD, Overlay
 from .shuttle import CutDetector, NetPrep, ShuttleStream, clean_trajectory, court_shuttle, gap_frames, median_background
 
 SCHEMA_VERSION = 4
-TRACKER_CACHE_VERSION = 4
+TRACKER_CACHE_VERSION = 5
 
 
 def _log(msg):
@@ -248,26 +248,17 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
     cache = stem + "_cache.pkl"
     # Records contain court coordinates and slot assignments. Old caches
     # without calibration metadata cannot safely be reused after a correction.
-    model_key = yolo
-    if yolo and detector is None and os.path.isfile(yolo):
-        from .models import _sha256
-        model_key = (os.path.abspath(yolo), _sha256(yolo))
-    pose_key = pose
-    if pose and detector is None and os.path.isfile(pose):
-        from .models import _sha256
-        pose_key = (os.path.abspath(pose), _sha256(pose))
-    reid_key = reid
-    if reid and os.path.isfile(reid):
-        from .models import _sha256
-        reid_key = (os.path.abspath(reid), _sha256(reid))
-    cache_key = (os.path.abspath(video), os.stat(video).st_mtime_ns, f0, f1, players, stride, pstride, court.corners,
-                 local_search, detector is None, model_key, TRACKER_CACHE_VERSION, pose_key, bool(perspective_height), reid_key)
+    # Neither can those made with other networks: the key holds the content of the files really used,
+    # named on the command line or found in the weights directory.
+    settings_key = (os.path.abspath(video), os.stat(video).st_mtime_ns, f0, f1, players, stride, pstride, court.corners,
+                    local_search, TRACKER_CACHE_VERSION, bool(perspective_height))
+    networks = dict(yolo=yolo, pose=pose, tracknet=tracknet, detector=detector, reid=reid)
     cached, n_det = None, None
     if reuse and os.path.exists(cache):
         with open(cache, "rb") as fh:
             cached = pickle.load(fh)
-        if len(cached) != 8 or cached[5] != cache_key:
-            log("cache missing metadata or video, court or tracking settings changed: analysing again")
+        if len(cached) != 8 or cached[5] != (settings_key, models_key(weights, **networks)):
+            log("cache missing metadata or video, court, networks or tracking settings changed: analysing again")
             cached = None
     if cached is not None:
         records, sh_xy, n, cuts, scenes, _, search_stats, moves = cached
@@ -277,7 +268,8 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
             court.add_scene(at, Court(np.float32(corners)))          # camera moves and new scenes, in order
         log("loaded cached players + shuttle track")
     else:
-        models = load_models(weights, device, yolo=yolo, pose=pose, tracknet=tracknet, detector=detector, reid=reid)
+        models = load_models(weights, device, **networks)
+        cache_key = (settings_key, models_key(weights, **networks))      # after loading: missing files are downloaded there
         prep = NetPrep(models.device)                       # TrackNet input + cut-detector thumbnail, as live does
         # ------------------------------------------------------------ 2. background for TrackNet
         step = max(1, (f1 - f0) // 300)

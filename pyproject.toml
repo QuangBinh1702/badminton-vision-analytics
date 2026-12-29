@@ -16,6 +16,7 @@ dependencies = [
     "scipy",
     "pillow",
     "onnx",
+    "onnxruntime>=1.16",          # NVIDIA GPU: replace it by onnxruntime-gpu (see README)
 ]
 
 [project.optional-dependencies]

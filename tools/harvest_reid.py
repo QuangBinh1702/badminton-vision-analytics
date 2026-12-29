@@ -4,10 +4,10 @@
         --exclude 90-120 --exclude 150-180
 
 Stage 1 runs the person detector on every --stride-th frame (court ROI + the two halves of its far part, where
-players are small) and keeps the detections in <out>/<name>_dets.pkl (re-used on the next run, so stage 2 can be
-tuned without detecting again; --redo to recompute).  Stage 2 links the boxes into tracklets, keeps clean
-full-body views and writes <out>/<name>/t00012_03.jpg (128x256, resized exactly as the network sees a crop) and
-<out>/<name>.meta.json.  `python tools/harvest_reid.py --zip data/reid` then packs everything for Colab.
+players are small) and keeps the detections in <out>/<name>_dets.pkl (re-used on the next run with the same
+settings, so stage 2 can be tuned without detecting again; --redo to recompute).  Stage 2 links the boxes into
+tracklets, keeps clean full-body views and writes <out>/<name>/t00012_03.jpg (128x256, cut and resized as the tracker
+shows a player to the network: the middle half of the box, Appearance.CROP_W) and <out>/<name>.meta.json.  `python tools/harvest_reid.py --zip data/reid` then packs everything for Colab.
 
 --exclude A-B (seconds, repeatable) leaves out time ranges, e.g. the hand-labelled evaluation clips, so a
 fine-tuned network can be scored on footage it never saw.
@@ -27,9 +27,16 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from badminton_analytics.court import Court  # noqa: E402
 from badminton_analytics.reid_harvest import (build_tracklets, conflicts, mark_clean, pick_crops)  # noqa: E402
-from badminton_analytics.players import court_roi  # noqa: E402
+from badminton_analytics.models import file_tag  # noqa: E402
+from badminton_analytics.players import Appearance, court_roi  # noqa: E402
 
 CROP_WH = (128, 256)
+
+
+def look_crop(frame, box):
+    """The part of a person box that the tracker shows the network (Appearance.CROP_W / CROP_H), cut out."""
+    x1, y1, x2, y2 = (int(v) for v in Appearance.look_boxes(np.asarray(box, np.float32)[None])[0])
+    return frame[max(0, y1):y2, max(0, x1):x2]
 
 
 def load_court(path):
@@ -79,10 +86,25 @@ def sample_frames(n_frames, fps, stride, start, end, exclude, pad=3.0):
     return out
 
 
+def stage1_params(a, court):
+    """Everything the detections of stage 1 depend on; kept with them, so that they are not re-used for another
+    question - above all not for one that leaves out (--exclude) footage they contain."""
+    return dict(video=(os.path.basename(a.video), os.path.getsize(a.video)), detector=file_tag(a.detector),
+                court=np.round(np.asarray(court.corners, float), 2).tolist(), stride=a.stride, start=a.start, end=a.end,
+                exclude=sorted([float(v) for v in e.split("-")] for e in a.exclude))
+
+
 def stage1(a, court):
     path = os.path.join(a.out, a.name + "_dets.pkl")
+    params = stage1_params(a, court)
     if os.path.exists(path) and not a.redo:
-        return pickle.load(open(path, "rb"))
+        with open(path, "rb") as fh:
+            data = pickle.load(fh)
+        old = data.get("params")
+        if old == params:
+            return data
+        print(f"{path}: " + ("made with other settings (" + ", ".join(k for k in params if old.get(k) != params[k]) + ")"
+                             if old else "does not say with which settings it was made") + " - detecting again", flush=True)
     from badminton_analytics.yolox_pose import YoloxDetector
     det = YoloxDetector(a.detector)
     cap = cv2.VideoCapture(a.video)
@@ -106,9 +128,10 @@ def stage1(a, court):
         dets.append((f, *detect_sample(det, frame, court)))
         if k % 200 == 0:
             print(f"  {k}/{len(frames)}", flush=True)
-    data = dict(fps=fps, wh=wh, stride=stride, dets=dets)
+    data = dict(fps=fps, wh=wh, stride=stride, dets=dets, params=params)
     os.makedirs(a.out, exist_ok=True)
-    pickle.dump(data, open(path, "wb"))
+    with open(path, "wb") as fh:
+        pickle.dump(data, fh)
     return data
 
 
@@ -157,8 +180,8 @@ def stage2(a, data, court):
         if not ok:
             continue
         for t, i in need[f]:
-            x1, y1, x2, y2 = (int(round(v)) for v in t.boxes[i])
-            crop = frame[max(0, y1):y2, max(0, x1):x2]
+            y1, y2 = (int(round(v)) for v in t.boxes[i][[1, 3]])
+            crop = look_crop(frame, t.boxes[i])
             if crop.size == 0:
                 continue
             name = f"{a.name}/t{t.global_id:05d}_{t.sel.index(i):02d}.jpg"
@@ -167,7 +190,7 @@ def stage2(a, data, court):
             m["files"].append(name)
             m["h"].append(round(y2 - y1))
     keep_ids = set(meta)
-    doc = dict(video=a.name, fps=fps, stride=stride, tracklets=sorted(meta.values(), key=lambda m: m["id"]),
+    doc = dict(video=a.name, fps=fps, stride=stride, crop=[Appearance.CROP_W, Appearance.CROP_H], tracklets=sorted(meta.values(), key=lambda m: m["id"]),
                conflicts=[[i, j] for i, j in sorted(set(all_pairs)) if i in keep_ids and j in keep_ids])
     json.dump(doc, open(os.path.join(a.out, a.name + ".meta.json"), "w"))
     n_img = sum(len(m["files"]) for m in meta.values())

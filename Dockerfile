@@ -6,6 +6,8 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY badminton_analytics ./badminton_analytics
 RUN pip install --no-cache-dir ".[server,video]"
+# the person detector runs on ONNX Runtime: the GPU build replaces the CPU one (they share one module name)
+RUN pip uninstall -y onnxruntime && pip install --no-cache-dir "onnxruntime-gpu>=1.20"
 # bake the weights into the image (or mount them and set BADMINTON_WEIGHTS)
 COPY weights ./weights
 ENV BADMINTON_WEIGHTS=/app/weights
