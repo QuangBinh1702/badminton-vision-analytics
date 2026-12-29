@@ -19,17 +19,18 @@ import numpy as np
 
 from .challenge import ChallengeRecorder, LandingDetector, describe, sequence_events, write_challenges
 from .court import SCENE_SPANS, CameraFollower, Court, scene_court, scene_frames
-from .court_auto import find_court, paint_masks
+from .court_auto import find_court, paint_masks, verify
 from .events import SHOT_LABELS, HitSequencer, hit_candidates, hit_scores
 from .highlights import (PRE_S, POST_S, HighlightRecorder, highlight_frames, pick_highlights, public_awards,
                          rally_highlights, render_highlight, shot_score, summary_card)
 from .live import LiveAnalyzer, LiveRenderer, analysis_step, default_names, player_state, public_hit
-from .models import load_models
+from .models import load_models, models_key
 from .players import SlotTracker, detect_due, detect_stride, finalize_tracks, reacquire_frames, recourt
 from .render import HUD, Overlay
 from .shuttle import CutDetector, NetPrep, ShuttleStream, clean_trajectory, court_shuttle, gap_frames, median_background
 
 SCHEMA_VERSION = 4
+TRACKER_CACHE_VERSION = 5
 
 
 def _log(msg):
@@ -139,15 +140,30 @@ def replay_window(cap, f0, hit, tracks, sh_xy, fps, cuts=()):
     return frames, states, hit["frame"] - a
 
 
+MIN_MANUAL_SUPPORT = 0.6    # measured on 5 club videos: right corners 0.77-0.97, another video's corners at most 0.45
+
+
+def check_manual_court(court, frames, log=_log):
+    """Warn when corners given by hand do not lie on the painted lines - typically the court file of
+    another video, which ruins player tracking without any error. -> support 0..1, None if not measurable."""
+    if not frames:
+        return None
+    _, support = verify(court, frames)
+    if support < MIN_MANUAL_SUPPORT:
+        log(f"WARNING: the court corners given do not match the lines in this video (match {support:.2f}, normally "
+            f"above {MIN_MANUAL_SUPPORT}) - is it the court of another video? Players will be lost or mixed up. "
+            "Check *_court_check.jpg, or leave out --court to detect the court automatically")
+    return support
+
+
 def _follow(tracker, court, moves, moved, at):
     """The camera was moved (no cut): from frame `at` on the court is `moved` - as LiveAnalyzer._use_court."""
     court.add_scene(at, moved)
     moves.append((at, moved.corners))
-    old, tracker.court = tracker.court, moved
-    tracker.pos = [None if q is None else moved.to_court(old.to_image([q]))[0] for q in tracker.pos]
-    tracker.vel = [np.zeros(2)] * len(tracker.pos)
+    old = tracker.court
+    tracker.change_court(moved)
     for i in range(at, len(tracker.records)):
-        tracker.records[i] = recourt(tracker.records[i], moved)
+        tracker.records[i] = recourt(tracker.records[i], moved, old)
 
 
 def _court_after_cut(video, frame, n_left, current, base_fit):
@@ -176,7 +192,7 @@ def _court_after_cut(video, frame, n_left, current, base_fit):
 
 def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0.0, duration=None,
                   stride=8, detect_fps=None, render=True, challenges=True, highlights=True, reuse=False, weights=None, device=None,
-                  detector=None, yolo=None, tracknet=None, log=_log):
+                  detector=None, yolo=None, pose=None, tracknet=None, log=_log, local_search=True, perspective_height=False, reid=None):
     """Whole-clip analysis of a fixed-camera recording.
 
     Writes <out stem>_stats.json and <out stem>_court_check.jpg, plus the annotated video `out`
@@ -192,6 +208,9 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
            frame). The output video keeps the source frame rate: positions in between are
            interpolated, and the shuttle is tracked on every frame.
     reuse: reuse detections cached by a previous run (<out stem>_cache.pkl) to redo events/rendering.
+    local_search: recover recent misses from weak detections and small crops when supported.
+    perspective_height: judge a player's height in the picture by where he stands (see SlotTracker);
+           better on our labelled clips (eval/identity/README.md), off until more footage is labelled.
     """
     out = out or os.path.splitext(video)[0] + "_analysed.mp4"
     stem = os.path.splitext(out)[0]
@@ -219,30 +238,38 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
             log("WARNING: the court found may be wrong – check *_court_check.jpg and pass court corners if it is")
     else:
         log("court: manual corners")
+        check_manual_court(court, sample_frames(cap, f0, f1, count=9, seek=True), log)
     cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
     ok, first = cap.read()
-    cv2.imwrite(stem + "_court_check.jpg", court.draw(first.copy(), (0, 0, 255), 2))
+    # OpenCV's imwrite can garble Vietnamese filenames on Windows.
+    cv2.imencode(".jpg", court.draw(first.copy(), (0, 0, 255), 2))[1].tofile(stem + "_court_check.jpg")
 
     courts = [dict(frame=0, corners=court.corners, fit=cscore)]     # one per camera position
     cache = stem + "_cache.pkl"
+    # Records contain court coordinates and slot assignments. Old caches
+    # without calibration metadata cannot safely be reused after a correction.
+    # Neither can those made with other networks: the key holds the content of the files really used,
+    # named on the command line or found in the weights directory.
+    settings_key = (os.path.abspath(video), os.stat(video).st_mtime_ns, f0, f1, players, stride, pstride, court.corners,
+                    local_search, TRACKER_CACHE_VERSION, bool(perspective_height))
+    networks = dict(yolo=yolo, pose=pose, tracknet=tracknet, detector=detector, reid=reid)
     cached, n_det = None, None
     if reuse and os.path.exists(cache):
         with open(cache, "rb") as fh:
             cached = pickle.load(fh)
-        if (cached[5] if len(cached) > 5 else 1) != pstride:
-            log(f"cache was made with another detection rate: analysing again")
+        if len(cached) != 8 or cached[5] != (settings_key, models_key(weights, **networks)):
+            log("cache missing metadata or video, court, networks or tracking settings changed: analysing again")
             cached = None
     if cached is not None:
-        records, sh_xy, n, *rest = cached
-        cuts = rest[0] if rest else []
-        for at, corners, fit in (rest[1] if len(rest) > 1 else []):
-            court.add_scene(at, Court(np.float32(corners)))
+        records, sh_xy, n, cuts, scenes, _, search_stats, moves = cached
+        for at, corners, fit in scenes:
             courts.append(dict(frame=at, corners=corners, fit=fit))
-        for at, corners in sorted((rest[3] if len(rest) > 3 else []) + [(c["frame"], c["corners"]) for c in courts[1:]]):
+        for at, corners in sorted(moves + [(c["frame"], c["corners"]) for c in courts[1:]]):
             court.add_scene(at, Court(np.float32(corners)))          # camera moves and new scenes, in order
         log("loaded cached players + shuttle track")
     else:
-        models = load_models(weights, device, yolo=yolo, tracknet=tracknet, detector=detector)
+        models = load_models(weights, device, **networks)
+        cache_key = (settings_key, models_key(weights, **networks))      # after loading: missing files are downloaded there
         prep = NetPrep(models.device)                       # TrackNet input + cut-detector thumbnail, as live does
         # ------------------------------------------------------------ 2. background for TrackNet
         step = max(1, (f1 - f0) // 300)
@@ -258,7 +285,9 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
 
         # ------------------------------------------------------------ 3. players + shuttle, one pass
         tracker = SlotTracker(players, court, reacquire_after=reacquire_frames(fps), fps=fps,
-                              appearance=getattr(models, "appearance", None))
+                              appearance=getattr(models, "appearance", None),
+                              local_detector=getattr(models.detector, "detect_local", None) if local_search else None,
+                              perspective_height=perspective_height)
         scene0 = 0                                          # detection rhythm restarts at every cut
         stream = ShuttleStream(models.tracknet, wh, bg, stride=stride, exact_tail=True, all_blobs=True)
         raw, cuts, cutter = [], [], CutDetector()
@@ -291,7 +320,7 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
                     _follow(tracker, court, moves, moved, at)
                     log(f"frame {fi - f0}: camera moved, court moved along")
             if detect_due(fi - f0, scene0, pstride) or tracker.wants_detection():
-                tracker.update(fr, *models.detector(fr))
+                tracker.detect(fr, models.detector)
             else:
                 tracker.skip()
             raw += stream.push(small.result()[0])
@@ -301,6 +330,10 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
         pool.shutdown()
         records, n = tracker.records, len(tracker.records)
         n_det = tracker.n_updates
+        search_stats = tracker.search_stats()
+        if tracker.n_searches or tracker.n_weak_recovered:
+            log(f"player recovery: {tracker.n_weak_recovered} from weak detections, "
+                f"{tracker.n_recovered} from {tracker.n_searches} local searches")
         own = court_shuttle([r[2] for r in raw], finalize_tracks(records, fps, breaks=cuts, hold=pstride - 1),
                             float(np.hypot(*wh)), fps, cuts)
         sh_xy, _ = clean_trajectory(own, float(np.hypot(*wh)), max_gap=gap_frames(fps), breaks=cuts)
@@ -308,12 +341,13 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
         log(f"tracking done in {dt:.0f}s ({n / max(dt, 1e-6):.1f} fps on {models.device}), "
             f"shuttle visible in {np.mean(~np.isnan(sh_xy[:, 0])) * 100:.0f}% of frames")
         with open(cache, "wb") as fh:
-            pickle.dump((records, sh_xy, n, cuts, [(c["frame"], c["corners"], c["fit"]) for c in courts[1:]], pstride, moves), fh)
+            scenes = [(c["frame"], c["corners"], c["fit"]) for c in courts[1:]]
+            pickle.dump((records, sh_xy, n, cuts, scenes, cache_key, search_stats, moves), fh)
 
     # ---------------------------------------------------------------- 4. events
     if cuts:
         log(f"scene cuts at frames {cuts}: each part is treated as its own rally")
-    tracks = finalize_tracks(records, fps, breaks=cuts, hold=pstride - 1)
+    tracks = finalize_tracks(records, fps, breaks=cuts, hold=pstride - 1, court=court)
     names = default_names(names, players)
     score = hit_scores(sh_xy, fps, wh[1], breaks=cuts)
     seq, lands = HitSequencer(players, fps, frame_h=wh[1]), LandingDetector(court, players, names, fps, wh)
@@ -332,6 +366,7 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
         schema_version=SCHEMA_VERSION, video=os.path.basename(video), fps=fps, frames=n, frame_size=list(wh),
         player_stride=pstride, detect_fps=round(fps / pstride, 2),
         detections_per_s=None if n_det is None else round(n_det * fps / max(n, 1), 2),
+        local_search=search_stats,
         court_fit=cscore, court_corners=court.corners, courts=courts, cuts=cuts,
         players=[dict(name=names[k], distance_m=round(float(p["dist"][-1]), 2),
                       tracked_pct=round(float(p["valid"].mean() * 100), 1)) for k, p in enumerate(tracks)],
@@ -410,7 +445,7 @@ def analyze_video(video, out=None, *, players=2, names=None, court=None, start=0
 def analyze_stream(source, out=None, *, jsonl=None, challenges=None, highlights=None, players=2, names=None, court=None,
                    calib_s=3.0,
                    latency_s=1.3, player_stride=None, detect_fps=None, max_frames=None, weights=None, device=None,
-                   detector=None, on_update=None, log=_log):
+                   detector=None, on_update=None, log=_log, local_search=True, yolo=None, pose=None, perspective_height=False, reid=None):
     """Run the live engine over a file or stream URL (rtsp://, rtmp://, http://, device index).
 
     out: annotated video (drawn `latency` behind, as a live overlay would be). jsonl: one update per
@@ -444,7 +479,8 @@ def analyze_stream(source, out=None, *, jsonl=None, challenges=None, highlights=
     fps = fps / step                       # 50/60 fps sources are analysed at 25/30 fps
 
     live = LiveAnalyzer(wh, fps, court, players, names, latency_s=latency_s, player_stride=player_stride, detect_fps=detect_fps,
-                        models=load_models(weights, device, detector=detector))
+                        models=load_models(weights, device, detector=detector, yolo=yolo, pose=pose, reid=reid), local_search=local_search,
+                        perspective_height=perspective_height)
     live.seed_background(calib)
     del calib
     hud = LiveRenderer(live) if out else None

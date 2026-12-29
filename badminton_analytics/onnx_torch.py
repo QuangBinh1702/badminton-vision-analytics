@@ -18,7 +18,9 @@ class OnnxTorch:
            "MatMul", "Shape", "Softmax", "GlobalAveragePool", "GlobalMaxPool", "Flatten", "Gemm",
            "BatchNormalization", "ReduceL2", "Clip", "Expand", "Div", "Constant", "Identity"}
 
-    def __init__(self, path, device):
+    def __init__(self, path, device, trainable=False):
+        """trainable=True: the float weights (more than one element) become torch Parameters, see
+        .params, and .forward(x) is differentiable (batch-norm stays in inference mode)."""
         import onnx
         from onnx import numpy_helper
         m = onnx.load(path)
@@ -33,6 +35,11 @@ class OnnxTorch:
             if a.numel() == 1:
                 self.scalars[t.name] = a.item()                 # read without a GPU sync
             self.consts[t.name] = a.to(self.device) if a.is_floating_point() else a     # integers: shapes, on the CPU
+        self.params = {}
+        if trainable:
+            for k, v in self.consts.items():
+                if v.is_floating_point() and v.numel() > 1:
+                    self.consts[k] = self.params[k] = torch.nn.Parameter(v.clone())
         self.nodes = [(n.op_type, list(n.input), list(n.output), _attrs(n)) for n in g.node]
         self.input = g.input[0].name
         self.outputs = [o.name for o in g.output]
@@ -44,8 +51,11 @@ class OnnxTorch:
     def _ints(t):
         return [int(v) for v in (t.tolist() if torch.is_tensor(t) else t)]
 
-    @torch.inference_mode()
     def __call__(self, x):
+        with torch.inference_mode():
+            return self.forward(x)
+
+    def forward(self, x):
         env = dict(self.consts)
         env[self.input] = x
         for op, ins, outs, at in self.nodes:
@@ -115,7 +125,7 @@ class OnnxTorch:
                 if len(a) > 2 and a[2] is not None:
                     r = r + at.get("beta", 1.0) * a[2]
             elif op == "BatchNormalization":
-                r = F.batch_norm(a[0], a[3], a[4], a[1], a[2], False, 0.0, at.get("epsilon", 1e-5))
+                r = F.batch_norm(a[0], a[3].detach(), a[4].detach(), a[1], a[2], False, 0.0, at.get("epsilon", 1e-5))
             elif op == "ReduceL2":
                 axes = self._ints(a[1]) if len(a) > 1 and a[1] is not None else at.get("axes")
                 r = torch.linalg.vector_norm(a[0], 2, dim=axes, keepdim=bool(at.get("keepdims", 1)))
@@ -136,3 +146,22 @@ class OnnxTorch:
             else:
                 env[outs[0]] = r
         return env[self.outputs[0]]
+
+
+def save_weights(src_path, dst_path, params):
+    """Copy the ONNX graph `src_path` to `dst_path` with the initializers named in `params`
+    ({name: torch tensor / array}) replaced - same graph, so every consumer of the original loads it."""
+    import numpy as np
+    import onnx
+    from onnx import numpy_helper
+    m = onnx.load(src_path)
+    done = set()
+    for t in m.graph.initializer:
+        if t.name in params:
+            v = params[t.name]
+            v = v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v)
+            t.CopyFrom(numpy_helper.from_array(v.astype(numpy_helper.to_array(t).dtype), t.name))
+            done.add(t.name)
+    if done != set(params):
+        raise KeyError(f"not in the graph: {sorted(set(params) - done)[:5]}")
+    onnx.save(m, dst_path)

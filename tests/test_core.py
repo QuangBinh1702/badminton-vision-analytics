@@ -390,3 +390,15 @@ def test_shuttle_of_the_next_court_is_ignored():
     assert np.allclose(out, ours)
     alone = court_shuttle(blobs, [dict(box=box, valid=np.zeros(n, bool))], float(np.hypot(1920, 1080)), 30.0)
     assert np.allclose(alone, theirs)                                  # no player tracked yet: the biggest blob, as before
+
+
+def test_manual_court_of_another_video_is_reported():
+    from badminton_analytics.pipeline import check_manual_court
+    right = Court([(736, 613), (1111, 620), (1712, 997), (161, 988)])
+    wrong = Court([(671, 439), (1225, 456), (1854, 989), (24, 939)])
+    img = np.full((1080, 1920, 3), (90, 120, 30), np.uint8)
+    img = right.draw(img, (255, 255, 255), 5)
+    said = []
+    assert check_manual_court(right, [img] * 3, said.append) > 0.7 and not said
+    assert check_manual_court(wrong, [img] * 3, said.append) < 0.5 and "WARNING" in said[0]
+    assert check_manual_court(right, [], said.append) is None

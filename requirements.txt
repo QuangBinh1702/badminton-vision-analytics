@@ -6,6 +6,7 @@ numpy
 scipy
 pillow
 onnx
+onnxruntime>=1.16
 fastapi>=0.110
 uvicorn[standard]>=0.29
 python-multipart

@@ -145,7 +145,7 @@ class LiveAnalyzer:
 
     def __init__(self, frame_size, fps, court, players=2, names=None, *, latency_s=1.3, history_s=10.0,
                  player_stride=None, detect_fps=None, background=None, models: Models | None = None, weights=None, device=None,
-                 detector=None, shuttle_stride=SEQ_LEN, exact_tail=False):
+                 detector=None, shuttle_stride=SEQ_LEN, exact_tail=False, local_search=True, perspective_height=False):
         self.wh = (int(frame_size[0]), int(frame_size[1]))
         self.fps = float(fps)
         self.court = Court.coerce(court)
@@ -178,7 +178,9 @@ class LiveAnalyzer:
 
         self.tracker = SlotTracker(self.n_players, self.court, keep_records=False,
                                    reacquire_after=reacquire_frames(self.fps), fps=self.fps,
-                                   appearance=getattr(self.models, "appearance", None))
+                                   appearance=getattr(self.models, "appearance", None),
+                                   local_detector=getattr(self.models.detector, "detect_local", None) if local_search else None,
+                                   perspective_height=perspective_height)
         self.stream = ShuttleStream(self.models.tracknet, self.wh, background, stride=shuttle_stride,
                                     exact_tail=exact_tail, all_blobs=True)
         self._bg = None if background is not None else RollingBackground(self.fps, device=self.models.device)
@@ -241,8 +243,7 @@ class LiveAnalyzer:
         if self.tracker.court.hidden:                   # the camera shows something else: nobody there is a player
             rec = self.tracker.skip()
         elif detect_due(idx, self._scene_start, self.player_stride) or self.tracker.wants_detection():
-            boxes, confs = self.models.detector(frame_bgr)
-            rec = self.tracker.update(frame_bgr, boxes, confs)
+            rec = self.tracker.detect(frame_bgr, self.models.detector)
             for a, b, back in self.tracker.swaps:     # partners' names were swapped: not yet final frames too
                 for k in range(max(len(self._records) - back + 1, self._committed - self._base, 0), len(self._records)):
                     r = self._records[k]
@@ -264,11 +265,10 @@ class LiveAnalyzer:
         """From `frame` on (or the first frame not final yet) the court is `found`. -> that frame"""
         at = max(frame, self._committed)
         self.court.add_scene(at, found)
-        old, self.tracker.court = self.tracker.court, found
-        self.tracker.pos = [None if q is None else found.to_court(old.to_image([q]))[0] for q in self.tracker.pos]
-        self.tracker.vel = [np.zeros(2)] * self.n_players       # same people, same slots: only re-measured
+        old = self.tracker.court
+        self.tracker.change_court(found)
         for i in range(max(0, at - self._base), len(self._records)):
-            self._records[i] = recourt(self._records[i], found)
+            self._records[i] = recourt(self._records[i], found, old)
         return at
 
     def _follow_camera(self, frame_bgr, idx):
@@ -380,7 +380,8 @@ class LiveAnalyzer:
         a = max(0, c0 - self._context) if self._final is not None else 0
         self.cuts = [c for c in self.cuts if c > base - 1]
         local = [c - base - a for c in self.cuts]           # scene starts inside the part being redone
-        pl = finalize_tracks(self._records[a:n], self.fps, self._max_gap_s, breaks=local, hold=self.player_stride - 1)
+        pl = finalize_tracks(self._records[a:n], self.fps, self._max_gap_s, breaks=local, hold=self.player_stride - 1, court=self.court,
+                             frame0=base + a)
         sh, _ = clean_trajectory(court_shuttle(self._raw[a:], pl, self._diag, self.fps, local), self._diag,
                                  max_gap=gap_frames(self.fps), breaks=local)
         score = hit_scores(sh, self.fps, self.wh[1], breaks=local)
@@ -488,6 +489,7 @@ class LiveAnalyzer:
                     cuts=list(self._all_cuts),
                     latency_frames=self.latency_frames, player_stride=self.player_stride,
                     detect_fps=round(self.fps / self.player_stride, 2),
+                    local_search=self.tracker.search_stats(),
                     detections_per_s=round(self.tracker.n_updates * self.fps / max(self.t, 1), 2))
 
 

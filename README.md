@@ -34,6 +34,9 @@ Video ─┬─ court.py    vạch trắng → Hough → chọn giả thuyết k
 pip install -e ".[server,video]"      # hoặc: pip install badminton_analytics-0.9.1-py3-none-any.whl[server,video]
 badminton-analytics weights           # tải yolo11n.pt + TrackNet_best.pt (kiểm tra sha256) – bỏ qua nếu đã có ./weights
 ```
+**Máy có GPU NVIDIA:** bộ phát hiện người mặc định (YOLOX) chạy bằng ONNX Runtime, mà gói cài sẵn chỉ dùng CPU. Đổi sang bản GPU:
+`pip uninstall -y onnxruntime` rồi `pip install onnxruntime-gpu` (bản khớp với CUDA của máy; hai gói không được cài cùng lúc).
+Nếu quên, chương trình vẫn chạy nhưng in cảnh báo và chậm hơn nhiều.
 `[server]` = FastAPI/uvicorn cho dịch vụ và trang demo; `[video]` = ffmpeg đóng gói sẵn (chỉ cần khi máy
 không có `ffmpeg`, để video kết quả và video minh chứng Challenge là H.264 phát được trên trình duyệt).
 Thư mục weights: tham số `--weights` → biến `BADMINTON_WEIGHTS` → `./weights` → `~/.cache/badminton_analytics/weights`.
@@ -257,7 +260,7 @@ Trên clip thứ hai, bản live khởi động nguội còn bắt thêm cú gia
 ## Giấy phép của các thành phần bên thứ ba – cần xem trước khi đưa vào sản phẩm thương mại
 - **Ultralytics YOLO11 (code + weights `yolo11n.pt`): AGPL-3.0.** Dùng trong dịch vụ thương mại/đóng mã nguồn cần
   mua Enterprise License của Ultralytics, hoặc thay bộ phát hiện người bằng model có giấy phép thoáng hơn:
-  truyền `detector=` (hàm `frame_bgr -> (boxes_xyxy, confidences)`) vào `LiveAnalyzer` / `analyze_video`.
+  truyền `detector=` (hàm `frame_bgr -> (boxes_xyxy, confidences)`, nhận cả khung hình) vào `LiveAnalyzer` / `analyze_video`.
 - **TrackNetV3** (kiến trúc + checkpoint): MIT. File weights được tải từ một bản mirror trên GitHub của checkpoint
   chính thức (link Google Drive gốc ghi trong `badminton_analytics/models.py`), có kiểm tra sha256.
 - **DejaVu Sans Bold** (font đi kèm cho HUD): DejaVu Fonts License.
